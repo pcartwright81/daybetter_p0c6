@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import logging
 from typing import Any
@@ -21,8 +22,6 @@ from .const import (
     ENDPOINT_LOGIN_EMAIL,
     ENDPOINT_REQUEST_OTP,
     LANGUAGE_TYPE,
-    RGB_FRAME_HEADER,
-    RGB_FRAME_SEGMENTS,
     SYSTEM_MODEL,
     USER_AGENT,
 )
@@ -30,6 +29,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
+_EDITION_CONCURRENCY = 5
 _AUTH_ERROR_CODES = frozenset({401, 403, 1001, 1002, 1003, 1004, 10001, 10002})
 _MODEL_CLASS_NAMES: dict[int, str] = {
     4: "Landscapes",
@@ -71,6 +71,9 @@ class EffectCatalog:
     def effects_in_category(self, category: str) -> list[str]:
         """Return sorted scene names for a category."""
         return list(self.by_category.get(category, ()))
+
+
+EMPTY_EFFECT_CATALOG = EffectCatalog({}, {})
 
 
 class DayBetterError(Exception):
@@ -124,12 +127,21 @@ class DayBetterDevice:
             device_id=device_id,
             topic=topic,
             name=name,
-            online=int(payload.get("deviceState", 0)) == 1,
-            is_on=int(payload.get("deviceSwitchStatus", 0)) == 1,
+            online=_safe_int(payload.get("deviceState")) == 1,
+            is_on=_safe_int(payload.get("deviceSwitchStatus")) == 1,
             mac=_normalize_mac(payload.get("deviceMac")),
             wlan_mac=_normalize_mac(payload.get("deviceWlanMac")),
             mold_pid=str(payload.get("deviceMoldPid") or DEFAULT_PID),
         )
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _normalize_mac(value: Any) -> str | None:
@@ -137,60 +149,6 @@ def _normalize_mac(value: Any) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned or None
-
-
-def crc16_modbus(data: bytes) -> int:
-    """Calculate CRC-16/Modbus (poly 0xA001, init 0xFFFF)."""
-    crc = 0xFFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
-    return crc
-
-
-def append_crc16(payload: bytes) -> bytes:
-    """Append 2-byte little-endian CRC-16/Modbus to a payload."""
-    return payload + crc16_modbus(payload).to_bytes(2, "little")
-
-
-def verify_crc16(frame: bytes) -> bool:
-    """Verify trailing 2-byte little-endian CRC-16/Modbus on a frame."""
-    if len(frame) < 3:
-        return False
-    expected = crc16_modbus(frame[:-2]).to_bytes(2, "little")
-    return frame[-2:] == expected
-
-
-def ensure_crc16(hex_command: str, speed: int = 50) -> str:
-    """Ensure a hex command frame has expected payload length and CRC-16/Modbus."""
-    cleaned = hex_command.strip().replace(" ", "").upper()
-    raw = bytes.fromhex(cleaned)
-    if len(raw) >= 3 and raw[0] == 0xA0:
-        expected_len = raw[2]
-        if len(raw) == expected_len + 2 and verify_crc16(raw):
-            return cleaned
-        if len(raw) < expected_len:
-            missing = expected_len - len(raw)
-            speed_byte = max(1, min(100, speed))
-            pad = bytes([speed_byte] + [0x00] * (missing - 1))
-            raw = raw + pad
-        return append_crc16(raw).hex().upper()
-    if len(raw) >= 3 and verify_crc16(raw):
-        return cleaned
-    return append_crc16(raw).hex().upper()
-
-
-def build_rgb_command(red: int, green: int, blue: int) -> str:
-    """Build an uppercase solid-RGB hex command with CRC-16/Modbus."""
-    for channel in (red, green, blue):
-        if not 0 <= channel <= 255:
-            raise ValueError(f"RGB channel out of range: {channel}")
-    payload = RGB_FRAME_HEADER + bytes((red, green, blue)) + RGB_FRAME_SEGMENTS
-    return append_crc16(payload).hex().upper()
 
 
 def _is_auth_failure(code: Any, message: str) -> bool:
@@ -267,13 +225,25 @@ class DayBetterApiClient:
                     raise DayBetterConnectionError(
                         f"HTTP {response.status} calling {endpoint}"
                     )
-                body: dict[str, Any] = await response.json(content_type=None)
+                try:
+                    body: Any = await response.json(content_type=None)
+                except ValueError as err:
+                    raise DayBetterError(
+                        f"Invalid JSON response from {endpoint}"
+                    ) from err
         except (TimeoutError, aiohttp.ClientError) as err:
             raise DayBetterConnectionError(
                 f"Connection error calling {endpoint}: {err}"
             ) from err
         except ValueError as err:
-            raise DayBetterError(f"Invalid JSON response from {endpoint}") from err
+            raise DayBetterAuthError(
+                f"Invalid request header or parameter for {endpoint}"
+            ) from err
+
+        if not isinstance(body, dict):
+            raise DayBetterError(
+                f"Unexpected JSON payload type from {endpoint}: {type(body).__name__}"
+            )
 
         code = body.get("code")
         message = str(body.get("message") or "")
@@ -302,12 +272,20 @@ class DayBetterApiClient:
             json_body={"code": otp_code.strip(), "account": email.strip()},
             include_auth=False,
         )
-        if not isinstance(data, dict) or not data.get("userToken"):
-            raise DayBetterAuthError("Login response missing userToken")
+        if (
+            not isinstance(data, dict)
+            or not data.get("userToken")
+            or data.get("userGroup") is None
+        ):
+            raise DayBetterAuthError("Login response missing required account fields")
+
+        try:
+            user_group = int(data["userGroup"])
+        except (TypeError, ValueError) as err:
+            raise DayBetterAuthError("Login response has invalid userGroup") from err
 
         token = str(data["userToken"])
         self._token = token
-        user_group = int(data["userGroup"])
         user_name = str(data.get("userName") or email)
         user_email = str(data.get("userMailbox") or email)
         return DayBetterUser(
@@ -328,9 +306,15 @@ class DayBetterApiClient:
         )
         if not isinstance(data, dict) or data.get("userGroup") is None:
             raise DayBetterAuthError("Token validation response missing userGroup")
+        try:
+            user_group = int(data["userGroup"])
+        except (TypeError, ValueError) as err:
+            raise DayBetterAuthError(
+                "Token validation response has invalid userGroup"
+            ) from err
         return DayBetterUser(
             token=self._token,
-            user_group=int(data["userGroup"]),
+            user_group=user_group,
             user_name=str(data.get("userName") or ""),
             email=str(data.get("userMailbox") or data.get("userName") or ""),
         )
@@ -343,11 +327,15 @@ class DayBetterApiClient:
         )
         if not isinstance(data, list):
             return []
-        return [
-            DayBetterDevice.from_api(item)
-            for item in data
-            if isinstance(item, dict) and item.get("deviceId") is not None
-        ]
+        devices: list[DayBetterDevice] = []
+        for item in data:
+            if not isinstance(item, dict) or item.get("deviceId") is None:
+                continue
+            try:
+                devices.append(DayBetterDevice.from_api(item))
+            except (TypeError, ValueError) as err:
+                _LOGGER.warning("Skipping malformed device payload: %s", err)
+        return devices
 
     async def async_set_power(self, device_id: int, is_on: bool) -> None:
         """Turn a device on or off via the REST control endpoint."""
@@ -452,55 +440,85 @@ class DayBetterApiClient:
     async def async_get_effect_catalog(
         self, device_pid: str = DEFAULT_PID
     ) -> EffectCatalog:
-        """Fetch categorized, sorted scene and on-device rhythm presets."""
+        """Fetch categorized, sorted scene and on-device rhythm presets concurrently."""
         by_category: dict[str, dict[str, str]] = {}
 
-        try:
-            classes = await self.async_get_model_classes(device_pid)
-        except DayBetterError as err:
-            _LOGGER.debug("Failed to load model classes for %s: %s", device_pid, err)
-            classes = []
+        classes_res, classics_res, rhythms_res = await asyncio.gather(
+            self.async_get_model_classes(device_pid),
+            self.async_get_classic_scenes(device_pid),
+            self.async_get_rhythm_effects(device_pid),
+            return_exceptions=True,
+        )
 
-        for model_class in classes:
+        for label, result in (
+            ("model classes", classes_res),
+            ("classic scenes", classics_res),
+            ("rhythm effects", rhythms_res),
+        ):
+            if isinstance(result, DayBetterAuthError):
+                raise result
+            if isinstance(result, DayBetterError):
+                _LOGGER.warning(
+                    "Failed to load %s for %s: %s", label, device_pid, result
+                )
+            elif isinstance(result, BaseException):
+                raise result
+
+        classes = classes_res if isinstance(classes_res, list) else []
+        semaphore = asyncio.Semaphore(_EDITION_CONCURRENCY)
+
+        async def _fetch_edition(
+            model_class: dict[str, Any],
+        ) -> tuple[str, dict[str, str]] | None:
             class_id = model_class.get("modelClassId")
             if class_id is None:
-                continue
+                return None
             try:
                 numeric_id = int(class_id)
+            except (TypeError, ValueError) as err:
+                _LOGGER.warning("Skipping invalid modelClassId %r: %s", class_id, err)
+                return None
+            async with semaphore:
                 edition = await self.async_get_edition_scenes(numeric_id, device_pid)
-            except (DayBetterError, ValueError) as err:
-                _LOGGER.debug(
-                    "Failed to load edition scenes for class %s: %s", class_id, err
-                )
-                continue
             if not edition:
-                continue
+                return None
             cat_name = str(
                 model_class.get("modelClassName")
                 or _MODEL_CLASS_NAMES.get(numeric_id)
                 or f"Scene {numeric_id}"
             ).strip()
-            bucket = by_category.setdefault(cat_name, {})
-            for name, order in edition.items():
+            return cat_name, edition
+
+        if classes:
+            edition_results = await asyncio.gather(
+                *(_fetch_edition(mc) for mc in classes),
+                return_exceptions=True,
+            )
+            for res in edition_results:
+                if isinstance(res, DayBetterAuthError):
+                    raise res
+                if isinstance(res, DayBetterError):
+                    _LOGGER.warning(
+                        "Failed to load edition scenes for %s: %s", device_pid, res
+                    )
+                    continue
+                if isinstance(res, BaseException):
+                    raise res
+                if res is not None:
+                    cat_name, edition = res
+                    bucket = by_category.setdefault(cat_name, {})
+                    for name, order in edition.items():
+                        bucket.setdefault(name, order)
+
+        if isinstance(classics_res, dict) and classics_res:
+            bucket = by_category.setdefault("Classic", {})
+            for name, order in classics_res.items():
                 bucket.setdefault(name, order)
 
-        try:
-            classics = await self.async_get_classic_scenes(device_pid)
-            if classics:
-                bucket = by_category.setdefault("Classic", {})
-                for name, order in classics.items():
-                    bucket.setdefault(name, order)
-        except DayBetterError as err:
-            _LOGGER.debug("Failed to load classic scenes for %s: %s", device_pid, err)
-
-        try:
-            rhythms = await self.async_get_rhythm_effects(device_pid)
-            if rhythms:
-                bucket = by_category.setdefault("Rhythm", {})
-                for name, order in rhythms.items():
-                    bucket.setdefault(name, order)
-        except DayBetterError as err:
-            _LOGGER.debug("Failed to load rhythm effects for %s: %s", device_pid, err)
+        if isinstance(rhythms_res, dict) and rhythms_res:
+            bucket = by_category.setdefault("Rhythm", {})
+            for name, order in rhythms_res.items():
+                bucket.setdefault(name, order)
 
         catalog = EffectCatalog.from_categories(by_category)
         _LOGGER.debug(
@@ -511,13 +529,6 @@ class DayBetterApiClient:
             catalog.categories,
         )
         return catalog
-
-    async def async_get_all_effects(
-        self, device_pid: str = DEFAULT_PID
-    ) -> dict[str, str]:
-        """Return flat category-prefixed {name: HEX_COMMAND} map for a device PID."""
-        catalog = await self.async_get_effect_catalog(device_pid)
-        return catalog.flat
 
 
 _HEX_CHARS = frozenset("0123456789ABCDEF")

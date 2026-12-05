@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import ATTR_ENTITY_ID, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 import voluptuous as vol
 
 from .api import DayBetterApiClient
@@ -22,6 +23,8 @@ type DayBetterConfigEntry = ConfigEntry[DayBetterDataUpdateCoordinator]
 
 PLATFORMS: list[Platform] = [Platform.LIGHT, Platform.SELECT, Platform.NUMBER]
 
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
 SERVICE_SEND_RAW_COMMAND_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
@@ -30,8 +33,15 @@ SERVICE_SEND_RAW_COMMAND_SCHEMA = vol.Schema(
 )
 
 
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register DayBetter P0C6 domain services."""
+    _async_register_services(hass)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) -> bool:
     """Set up DayBetter P0C6 from a config entry."""
+    _async_register_services(hass)
     session = async_get_clientsession(hass)
     api = DayBetterApiClient(session, token=entry.data[CONF_TOKEN])
     coordinator = DayBetterDataUpdateCoordinator(
@@ -43,36 +53,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) ->
     )
 
     await coordinator.async_config_entry_first_refresh()
-    coordinator.async_start_websocket()
     entry.runtime_data = coordinator
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     async def _async_stop_ws(_event: Event) -> None:
         await coordinator.async_stop_websocket()
 
+    entry.async_on_unload(coordinator.async_stop_websocket)
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_ws)
     )
-
-    _async_register_services(hass)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.async_start_websocket()
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) -> bool:
     """Unload a DayBetter P0C6 config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    await entry.runtime_data.async_stop_websocket()
-
-    loaded_entries = [
-        cfg
-        for cfg in hass.config_entries.async_entries(DOMAIN)
-        if cfg.entry_id != entry.entry_id and cfg.runtime_data is not None
-    ]
-    if not loaded_entries and hass.services.has_service(
-        DOMAIN, SERVICE_SEND_RAW_COMMAND
-    ):
-        hass.services.async_remove(DOMAIN, SERVICE_SEND_RAW_COMMAND)
-
+    if unload_ok:
+        await entry.runtime_data.async_stop_websocket()
     return unload_ok
 
 
@@ -90,18 +90,25 @@ def _async_register_services(hass: HomeAssistant) -> None:
             if (
                 entity_entry is None
                 or entity_entry.platform != DOMAIN
+                or entity_entry.domain != Platform.LIGHT
                 or entity_entry.config_entry_id is None
             ):
-                raise HomeAssistantError(f"Entity {entity_id} is not a {DOMAIN} entity")
+                raise HomeAssistantError(
+                    f"Entity {entity_id} is not a {DOMAIN} light entity"
+                )
             config_entry = hass.config_entries.async_get_entry(
                 entity_entry.config_entry_id
             )
-            if config_entry is None or config_entry.runtime_data is None:
+            if (
+                config_entry is None
+                or config_entry.state is not ConfigEntryState.LOADED
+            ):
                 raise HomeAssistantError(f"Config entry for {entity_id} is not loaded")
             prefix = f"{DOMAIN}_"
-            if not entity_entry.unique_id.startswith(prefix):
+            suffix = entity_entry.unique_id.removeprefix(prefix)
+            if not entity_entry.unique_id.startswith(prefix) or not suffix.isdigit():
                 raise HomeAssistantError(f"Cannot determine device ID for {entity_id}")
-            device_id = int(entity_entry.unique_id.removeprefix(prefix))
+            device_id = int(suffix)
             coordinator: DayBetterDataUpdateCoordinator = config_entry.runtime_data
             await coordinator.async_send_raw_command(device_id, hex_data)
 

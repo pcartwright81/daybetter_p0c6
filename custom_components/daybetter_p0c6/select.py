@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DayBetterConfigEntry
@@ -17,14 +17,40 @@ async def async_setup_entry(
 ) -> None:
     """Set up DayBetter effect category and effect select entities."""
     coordinator = entry.runtime_data
-    entities: list[SelectEntity] = []
-    for device_id in coordinator.data:
-        entities.append(DayBetterEffectCategorySelect(coordinator, device_id))
-        entities.append(DayBetterEffectSelect(coordinator, device_id))
-    async_add_entities(entities)
+    known_ids: set[int] = set()
+
+    @callback
+    def _async_add_new_entities() -> None:
+        new_ids = sorted(set(coordinator.data or {}) - known_ids)
+        if not new_ids:
+            return
+        known_ids.update(new_ids)
+        entities: list[SelectEntity] = []
+        for device_id in new_ids:
+            entities.append(DayBetterEffectCategorySelect(coordinator, device_id))
+            entities.append(DayBetterEffectSelect(coordinator, device_id))
+        async_add_entities(entities)
+
+    _async_add_new_entities()
+    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
 
 
-class DayBetterEffectCategorySelect(DayBetterEntity, SelectEntity):
+class _DayBetterEffectSelectBase(DayBetterEntity, SelectEntity):
+    """Shared category resolution helpers for DayBetter effect select entities."""
+
+    def _active_category(self) -> str | None:
+        device = self._device
+        if device is None:
+            return None
+        catalog = self.coordinator.get_effect_catalog(device.mold_pid)
+        if not catalog.by_category:
+            return None
+        if device.effect_category in catalog.by_category:
+            return device.effect_category
+        return next(iter(catalog.by_category))
+
+
+class DayBetterEffectCategorySelect(_DayBetterEffectSelectBase):
     """Select entity to filter effects by category."""
 
     _attr_translation_key = "effect_category"
@@ -40,22 +66,20 @@ class DayBetterEffectCategorySelect(DayBetterEntity, SelectEntity):
 
     @property
     def options(self) -> list[str]:
-        return self.coordinator.get_effect_catalog(self._device.mold_pid).categories
+        device = self._device
+        if device is None:
+            return []
+        return self.coordinator.get_effect_catalog(device.mold_pid).categories
 
     @property
     def current_option(self) -> str | None:
-        options = self.options
-        if not options:
-            return None
-        if self._device.effect_category in options:
-            return self._device.effect_category
-        return options[0]
+        return self._active_category()
 
     async def async_select_option(self, option: str) -> None:
         await self.coordinator.async_set_effect_category(self._device_id, option)
 
 
-class DayBetterEffectSelect(DayBetterEntity, SelectEntity):
+class DayBetterEffectSelect(_DayBetterEffectSelectBase):
     """Select entity showing effects within the chosen category."""
 
     _attr_translation_key = "effect"
@@ -69,33 +93,27 @@ class DayBetterEffectSelect(DayBetterEntity, SelectEntity):
         super().__init__(coordinator, device_id)
         self._attr_unique_id = f"{DOMAIN}_{device_id}_effect"
 
-    def _active_category(self) -> str | None:
-        catalog = self.coordinator.get_effect_catalog(self._device.mold_pid)
-        if not catalog.categories:
-            return None
-        if self._device.effect_category in catalog.by_category:
-            return self._device.effect_category
-        return catalog.categories[0]
-
     @property
     def options(self) -> list[str]:
+        device = self._device
         category = self._active_category()
-        if not category:
+        if device is None or not category:
             return []
-        return self.coordinator.get_effect_catalog(
-            self._device.mold_pid
-        ).effects_in_category(category)
+        return self.coordinator.get_effect_catalog(device.mold_pid).effects_in_category(
+            category
+        )
 
     @property
     def current_option(self) -> str | None:
+        device = self._device
         category = self._active_category()
-        effect = self._device.effect
-        if not category or not effect:
+        if device is None or not category or not device.effect:
             return None
         prefix = f"{category}: "
-        if effect.startswith(prefix):
-            scene = effect.removeprefix(prefix)
-            if scene in self.options:
+        if device.effect.startswith(prefix):
+            scene = device.effect.removeprefix(prefix)
+            catalog = self.coordinator.get_effect_catalog(device.mold_pid)
+            if scene in catalog.by_category.get(category, {}):
                 return scene
         return None
 

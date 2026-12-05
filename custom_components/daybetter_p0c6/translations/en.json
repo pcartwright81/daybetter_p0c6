@@ -42,12 +42,14 @@
     "error": {
       "cannot_connect": "Unable to reach the DayBetter cloud API.",
       "invalid_auth": "Invalid authentication credentials or expired token.",
+      "invalid_email": "Please enter a valid email address.",
       "otp_request_failed": "Could not send verification code to that email address.",
       "unknown": "Unexpected error occurred."
     },
     "abort": {
       "already_configured": "This DayBetter account is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "wrong_account": "Please sign in with the same DayBetter account that was originally configured."
     }
   },
   "entity": {

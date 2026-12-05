@@ -14,7 +14,6 @@ SYSTEM_MODEL = "Android"
 USER_AGENT = "okhttp/4.12.0"
 
 DEFAULT_PID = "P0C6"
-SUPPORTED_PIDS = frozenset({DEFAULT_PID})
 
 CONF_TOKEN = "token"
 CONF_USER_GROUP = "user_group"
@@ -23,6 +22,8 @@ CONF_OTP_CODE = "otp_code"
 
 SCAN_INTERVAL = timedelta(seconds=60)
 WS_HEARTBEAT_INTERVAL = 20
+WS_RECEIVE_TIMEOUT = 50
+WS_SHUTDOWN_TIMEOUT = 5
 WS_RECONNECT_MIN_DELAY = 5
 WS_RECONNECT_MAX_DELAY = 120
 
@@ -35,6 +36,7 @@ RGB_FRAME_SEGMENTS = bytes(range(1, 21))
 
 SERVICE_SEND_RAW_COMMAND = "send_raw_command"
 ATTR_HEX_DATA = "hex_data"
+MAX_RAW_HEX_BYTES = 512
 
 ENDPOINT_REQUEST_OTP = "/public/app/captcha/emailNewCode"
 ENDPOINT_LOGIN_EMAIL = "/public/app/user/login/newEmail"

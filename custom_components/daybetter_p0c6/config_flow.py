@@ -6,6 +6,11 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
 import voluptuous as vol
 
 from .api import (
@@ -19,9 +24,32 @@ from .const import CONF_EMAIL, CONF_OTP_CODE, CONF_TOKEN, CONF_USER_GROUP, DOMAI
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_TOKEN_SCHEMA = vol.Schema({vol.Required(CONF_TOKEN): str})
-STEP_EMAIL_SCHEMA = vol.Schema({vol.Required(CONF_EMAIL): str})
+STEP_TOKEN_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_TOKEN): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        )
+    }
+)
+STEP_EMAIL_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_EMAIL): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.EMAIL)
+        )
+    }
+)
 STEP_OTP_SCHEMA = vol.Schema({vol.Required(CONF_OTP_CODE): str})
+
+
+def _is_valid_token(token: str) -> bool:
+    return bool(token) and not any(ch in token for ch in ("\r", "\n"))
+
+
+def _is_valid_email(email: str) -> bool:
+    local, sep, domain = email.partition("@")
+    return bool(
+        local and sep and "." in domain and not any(ch.isspace() for ch in email)
+    )
 
 
 class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -65,19 +93,22 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             token = user_input[CONF_TOKEN].strip()
-            session = async_get_clientsession(self.hass)
-            client = DayBetterApiClient(session, token=token)
-            try:
-                user = await client.async_get_app_user()
-            except DayBetterAuthError:
+            if not _is_valid_token(token):
                 errors["base"] = "invalid_auth"
-            except DayBetterConnectionError:
-                errors["base"] = "cannot_connect"
-            except DayBetterError:
-                _LOGGER.exception("Unexpected API error validating token")
-                errors["base"] = "unknown"
             else:
-                return await self._async_finish_auth(user)
+                session = async_get_clientsession(self.hass)
+                client = DayBetterApiClient(session, token=token)
+                try:
+                    user = await client.async_get_app_user()
+                except DayBetterAuthError:
+                    errors["base"] = "invalid_auth"
+                except DayBetterConnectionError:
+                    errors["base"] = "cannot_connect"
+                except Exception:
+                    _LOGGER.exception("Unexpected error validating DayBetter token")
+                    errors["base"] = "unknown"
+                else:
+                    return await self._async_finish_auth(user)
 
         return self.async_show_form(
             step_id="token",
@@ -92,18 +123,24 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             email = user_input[CONF_EMAIL].strip()
-            session = async_get_clientsession(self.hass)
-            client = DayBetterApiClient(session)
-            try:
-                await client.async_request_email_otp(email)
-            except DayBetterConnectionError:
-                errors["base"] = "cannot_connect"
-            except DayBetterError:
-                _LOGGER.exception("Failed to request DayBetter OTP")
-                errors["base"] = "otp_request_failed"
+            if not _is_valid_email(email):
+                errors["base"] = "invalid_email"
             else:
-                self._email = email
-                return await self.async_step_verify_otp()
+                session = async_get_clientsession(self.hass)
+                client = DayBetterApiClient(session)
+                try:
+                    await client.async_request_email_otp(email)
+                except DayBetterConnectionError:
+                    errors["base"] = "cannot_connect"
+                except DayBetterError:
+                    _LOGGER.exception("Failed to request DayBetter OTP")
+                    errors["base"] = "otp_request_failed"
+                except Exception:
+                    _LOGGER.exception("Unexpected error requesting DayBetter OTP")
+                    errors["base"] = "unknown"
+                else:
+                    self._email = email
+                    return await self.async_step_verify_otp()
 
         return self.async_show_form(
             step_id="email_otp",
@@ -115,43 +152,53 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Verify the 6-digit OTP code and obtain a session token."""
+        if not self._email:
+            return await self.async_step_email_otp()
+
         errors: dict[str, str] = {}
-        if user_input is not None and self._email:
+        if user_input is not None:
             otp_code = user_input[CONF_OTP_CODE].strip()
-            session = async_get_clientsession(self.hass)
-            client = DayBetterApiClient(session)
-            try:
-                user = await client.async_login_email(self._email, otp_code)
-            except DayBetterAuthError:
-                errors["base"] = "invalid_auth"
-            except DayBetterConnectionError:
-                errors["base"] = "cannot_connect"
-            except DayBetterError:
-                _LOGGER.exception("Failed to verify DayBetter OTP")
+            if not otp_code:
                 errors["base"] = "invalid_auth"
             else:
-                return await self._async_finish_auth(user)
+                session = async_get_clientsession(self.hass)
+                client = DayBetterApiClient(session)
+                try:
+                    user = await client.async_login_email(self._email, otp_code)
+                except DayBetterAuthError:
+                    errors["base"] = "invalid_auth"
+                except DayBetterConnectionError:
+                    errors["base"] = "cannot_connect"
+                except DayBetterError:
+                    _LOGGER.exception("Failed to verify DayBetter OTP")
+                    errors["base"] = "invalid_auth"
+                except Exception:
+                    _LOGGER.exception("Unexpected error verifying DayBetter OTP")
+                    errors["base"] = "unknown"
+                else:
+                    return await self._async_finish_auth(user)
 
         return self.async_show_form(
             step_id="verify_otp",
             data_schema=STEP_OTP_SCHEMA,
-            description_placeholders={"email": self._email or ""},
+            description_placeholders={"email": self._email},
             errors=errors,
         )
 
     async def _async_finish_auth(self, user: DayBetterUser) -> ConfigFlowResult:
+        await self.async_set_unique_id(str(user.user_group))
         entry_data = {
             CONF_TOKEN: user.token,
             CONF_USER_GROUP: user.user_group,
             CONF_EMAIL: user.email,
         }
         if self._reauth_entry is not None:
+            self._abort_if_unique_id_mismatch(reason="wrong_account")
             return self.async_update_reload_and_abort(
                 self._reauth_entry,
                 data_updates=entry_data,
             )
 
-        await self.async_set_unique_id(str(user.user_group))
         self._abort_if_unique_id_configured()
 
         title = user.email or user.user_name or f"DayBetter ({user.user_group})"

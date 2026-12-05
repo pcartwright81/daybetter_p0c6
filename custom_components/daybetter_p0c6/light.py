@@ -10,7 +10,7 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DayBetterConfigEntry
@@ -24,11 +24,22 @@ async def async_setup_entry(
     entry: DayBetterConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up DayBetter light entities from a config entry."""
+    """Set up DayBetter light entities and listen for dynamically added devices."""
     coordinator = entry.runtime_data
-    async_add_entities(
-        DayBetterLightEntity(coordinator, device_id) for device_id in coordinator.data
-    )
+    known_ids: set[int] = set()
+
+    @callback
+    def _async_add_new_entities() -> None:
+        new_ids = sorted(set(coordinator.data or {}) - known_ids)
+        if not new_ids:
+            return
+        known_ids.update(new_ids)
+        async_add_entities(
+            DayBetterLightEntity(coordinator, device_id) for device_id in new_ids
+        )
+
+    _async_add_new_entities()
+    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
 
 
 class DayBetterLightEntity(DayBetterEntity, LightEntity):
@@ -47,42 +58,53 @@ class DayBetterLightEntity(DayBetterEntity, LightEntity):
         self._attr_unique_id = f"{DOMAIN}_{device_id}"
 
     @property
-    def is_on(self) -> bool:
-        return self._device.is_on
+    def is_on(self) -> bool | None:
+        device = self._device
+        return device.is_on if device is not None else None
 
     @property
     def rgb_color(self) -> tuple[int, int, int] | None:
-        if self._device.effect:
+        device = self._device
+        if device is None or device.effect:
             return None
-        return self._device.rgb_color
+        return device.rgb_color
 
     @property
     def brightness(self) -> int | None:
-        return self._device.brightness
+        device = self._device
+        return device.brightness if device is not None else None
 
     @property
     def effect(self) -> str | None:
-        return self._device.effect
+        device = self._device
+        return device.effect if device is not None else None
 
     @property
     def effect_list(self) -> list[str] | None:
-        effects = self.coordinator.get_effects_for_pid(self._device.mold_pid)
+        device = self._device
+        if device is None:
+            return None
+        effects = self.coordinator.get_effects_for_pid(device.mold_pid)
         return list(effects) if effects else None
 
     @property
     def supported_features(self) -> LightEntityFeature:
-        if self.effect_list:
+        device = self._device
+        if device is not None and self.coordinator.get_effects_for_pid(device.mold_pid):
             return LightEntityFeature.EFFECT
         return LightEntityFeature(0)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the lamp and optionally set RGB color, brightness, or effect."""
+        device = self._device
         effect: str | None = kwargs.get(ATTR_EFFECT)
         rgb_color: tuple[int, int, int] | None = kwargs.get(ATTR_RGB_COLOR)
         brightness: int | None = kwargs.get(ATTR_BRIGHTNESS)
 
-        if not self._device.is_on or (
-            effect is None and rgb_color is None and brightness is None
+        if (
+            device is None
+            or not device.is_on
+            or (effect is None and rgb_color is None and brightness is None)
         ):
             await self.coordinator.async_set_power(self._device_id, True)
 
@@ -91,7 +113,10 @@ class DayBetterLightEntity(DayBetterEntity, LightEntity):
             return
 
         if rgb_color is not None or brightness is not None:
-            target_rgb = rgb_color or self._device.rgb_color or (255, 255, 255)
+            current_rgb = device.rgb_color if device is not None else None
+            target_rgb = (
+                rgb_color if rgb_color is not None else (current_rgb or (255, 255, 255))
+            )
             await self.coordinator.async_set_rgb(
                 self._device_id,
                 target_rgb,

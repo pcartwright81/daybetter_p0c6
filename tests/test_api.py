@@ -26,8 +26,9 @@ from custom_components.daybetter_p0c6.const import (
 
 @dataclass
 class _FakeResponse:
-    payload: dict[str, Any]
+    payload: Any
     status: int = 200
+    json_error: Exception | None = None
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -35,19 +36,27 @@ class _FakeResponse:
     async def __aexit__(self, *args: object) -> None:
         return None
 
-    async def json(self, *, content_type: str | None = None) -> dict[str, Any]:
+    async def json(self, *, content_type: str | None = None) -> Any:
+        if self.json_error is not None:
+            raise self.json_error
         return self.payload
 
 
 class _FakeSession:
     def __init__(
-        self, responses: dict[str, _FakeResponse | list[_FakeResponse]]
+        self,
+        responses: dict[str, _FakeResponse | list[_FakeResponse]],
+        *,
+        post_error: Exception | None = None,
     ) -> None:
         self._responses = responses
+        self._post_error = post_error
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def post(self, url: str, **kwargs: Any) -> _FakeResponse:
         self.calls.append((url, kwargs))
+        if self._post_error is not None:
+            raise self._post_error
         endpoint = url.removeprefix(API_BASE_URL)
         entry = self._responses[endpoint]
         if isinstance(entry, list):
@@ -94,6 +103,26 @@ async def test_email_otp_and_login_flow() -> None:
     assert login_kwargs["json"] == {"code": "123456", "account": "user@example.com"}
 
 
+async def test_login_email_validates_user_group_before_setting_token() -> None:
+    session = _FakeSession(
+        {
+            ENDPOINT_LOGIN_EMAIL: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "success",
+                    "data": {"userToken": "tok_new"},
+                }
+            )
+        }
+    )
+    client = DayBetterApiClient(session, token="tok_existing")  # type: ignore[arg-type]
+
+    with pytest.raises(DayBetterAuthError):
+        await client.async_login_email("user@example.com", "123456")
+
+    assert client.token == "tok_existing"
+
+
 async def test_get_app_user_uses_form_urlencoded_empty_body() -> None:
     session = _FakeSession(
         {
@@ -123,7 +152,7 @@ async def test_get_app_user_uses_form_urlencoded_empty_body() -> None:
     assert "json" not in kwargs
 
 
-async def test_get_devices_and_set_power() -> None:
+async def test_get_devices_handles_null_fields_and_set_power() -> None:
     session = _FakeSession(
         {
             ENDPOINT_GET_DEVICE: _FakeResponse(
@@ -145,8 +174,8 @@ async def test_get_devices_and_set_power() -> None:
                             "deviceId": 100002,
                             "deviceName": "DEVTOPIC0002",
                             "deviceGroupName": "Desk Lamp",
-                            "deviceState": 0,
-                            "deviceSwitchStatus": 0,
+                            "deviceState": None,
+                            "deviceSwitchStatus": None,
                             "deviceMac": "AA:BB:CC:DD:EE:03",
                             "deviceWlanMac": "AA:BB:CC:DD:EE:04",
                             "deviceMoldPid": "P0C6",
@@ -177,7 +206,7 @@ async def test_get_devices_and_set_power() -> None:
     assert kwargs["json"] == {"deviceSwitchStatus": 1, "deviceId": 100002}
 
 
-async def test_get_all_effects_aggregates_classics_editions_and_rhythms() -> None:
+async def test_get_effect_catalog_aggregates_classics_editions_and_rhythms() -> None:
     session = _FakeSession(
         {
             ENDPOINT_GET_MODEL_CLASSICS: _FakeResponse(
@@ -257,20 +286,54 @@ async def test_get_all_effects_aggregates_classics_editions_and_rhythms() -> Non
     )
     client = DayBetterApiClient(session, token="tok_live")  # type: ignore[arg-type]
 
-    effects = await client.async_get_all_effects("P0C6")
+    catalog = await client.async_get_effect_catalog("P0C6")
 
-    assert effects == {
+    assert catalog.flat == {
         "Classic: Warm Fade": "A009082A070200",
         "Festival: Christmas": "A009042270FF",
         "Moods: Pleasure": "A0090428F0F8",
         "Rhythm: Spectrum": "A00904311122",
     }
-    assert list(effects) == [
+    assert list(catalog.flat) == [
         "Classic: Warm Fade",
         "Festival: Christmas",
         "Moods: Pleasure",
         "Rhythm: Spectrum",
     ]
+
+
+async def test_effect_catalog_propagates_auth_errors() -> None:
+    session = _FakeSession(
+        {
+            ENDPOINT_GET_MODEL_CLASS: _FakeResponse(
+                {"code": 401, "message": "token expired", "data": None}, status=401
+            ),
+            ENDPOINT_GET_MODEL_CLASSICS: _FakeResponse(
+                {"code": 1, "message": "success", "data": {"list": []}}
+            ),
+            ENDPOINT_GET_RHYTHM_MODEL: _FakeResponse(
+                {"code": 1, "message": "success", "data": {"deviceList": []}}
+            ),
+        }
+    )
+    client = DayBetterApiClient(session, token="expired")  # type: ignore[arg-type]
+
+    with pytest.raises(DayBetterAuthError):
+        await client.async_get_effect_catalog("P0C6")
+
+
+async def test_malformed_json_and_header_value_errors() -> None:
+    non_dict_session = _FakeSession(
+        {ENDPOINT_GET_DEVICE: _FakeResponse(payload=["unexpected", "list"])}
+    )
+    client = DayBetterApiClient(non_dict_session, token="tok_live")  # type: ignore[arg-type]
+    with pytest.raises(DayBetterError, match="Unexpected JSON payload type"):
+        await client.async_get_devices(1000001)
+
+    header_err_session = _FakeSession({}, post_error=ValueError("newline in header"))
+    bad_client = DayBetterApiClient(header_err_session, token="bad\ntoken")  # type: ignore[arg-type]
+    with pytest.raises(DayBetterAuthError, match="Invalid request header"):
+        await bad_client.async_get_app_user()
 
 
 async def test_auth_errors_raise_daybetter_auth_error() -> None:

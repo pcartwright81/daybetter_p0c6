@@ -11,3 +11,5 @@ config/*.db*
 config/*.log*
 config/.HA_VERSION
 config/home-assistant.log*
+config/.cache/
+config/.ha_run.lock
