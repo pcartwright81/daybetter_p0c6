@@ -1,6 +1,6 @@
 {
   "name": "DayBetter P0C6 Home Assistant Integration",
-  "image": "mcr.microsoft.com/devcontainers/python:3.14",
+  "image": "mcr.microsoft.com/devcontainers/python:3.15",
   "features": {
     "ghcr.io/devcontainers-extra/features/uv:1": {}
   },
