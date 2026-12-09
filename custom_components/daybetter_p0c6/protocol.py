@@ -15,16 +15,34 @@ class DeviceStatus:
     rgb_color: tuple[int, int, int]
 
 
+def _build_crc16_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for i in range(256):
+        crc = i
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xA001) if (crc & 1) else (crc >> 1)
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC16_TABLE = _build_crc16_table()
+
+
+def _parse_hex_bytes(hex_data: str, *, label: str = "Hex command") -> bytes:
+    """Validate and decode a hex string, rejecting embedded control whitespace."""
+    if any(ch in hex_data for ch in ("\r", "\n", "\t", "\x0b", "\x0c")):
+        raise ValueError(f"{label} cannot contain control whitespace")
+    cleaned = hex_data.strip().replace(" ", "")
+    if not cleaned:
+        raise ValueError(f"{label} cannot be empty")
+    return bytes.fromhex(cleaned)
+
+
 def crc16_modbus(data: bytes) -> int:
     """Calculate CRC-16/Modbus (poly 0xA001, init 0xFFFF)."""
     crc = 0xFFFF
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
+        crc = (crc >> 8) ^ _CRC16_TABLE[(crc ^ byte) & 0xFF]
     return crc
 
 
@@ -43,11 +61,8 @@ def verify_crc16(frame: bytes) -> bool:
 
 def is_speed_template(hex_command: str) -> bool:
     """Return True if the hex command is an 0xA0 template requiring a speed byte."""
-    cleaned = hex_command.strip().replace(" ", "").upper()
-    if not cleaned:
-        return False
     try:
-        raw = bytes.fromhex(cleaned)
+        raw = _parse_hex_bytes(hex_command)
     except ValueError:
         return False
     return len(raw) >= 3 and raw[0] == 0xA0 and len(raw) < raw[2]
@@ -55,24 +70,27 @@ def is_speed_template(hex_command: str) -> bool:
 
 def ensure_crc16(hex_command: str, speed: int = 50) -> str:
     """Ensure a hex command frame has expected payload length and valid CRC-16/Modbus."""
-    cleaned = hex_command.strip().replace(" ", "").upper()
-    if not cleaned:
-        raise ValueError("Hex command cannot be empty")
-    raw = bytes.fromhex(cleaned)
+    raw = _parse_hex_bytes(hex_command, label="Hex command")
     if len(raw) >= 3 and raw[0] == 0xA0:
         expected_len = raw[2]
+        if expected_len < 3:
+            raise ValueError(f"Invalid 0xA0 frame length header: {expected_len}")
         if len(raw) == expected_len + 2:
             if verify_crc16(raw):
-                return cleaned
+                return raw.hex().upper()
             return append_crc16(raw[:-2]).hex().upper()
+        if len(raw) == expected_len:
+            return append_crc16(raw).hex().upper()
         if len(raw) < expected_len:
             missing = expected_len - len(raw)
             speed_byte = max(1, min(100, speed))
             pad = bytes([speed_byte] + [0x00] * (missing - 1))
-            raw = raw + pad
-        return append_crc16(raw).hex().upper()
+            return append_crc16(raw + pad).hex().upper()
+        raise ValueError(
+            f"0xA0 frame length {len(raw)} does not match header length {expected_len}"
+        )
     if len(raw) >= 3 and verify_crc16(raw):
-        return cleaned
+        return raw.hex().upper()
     return append_crc16(raw).hex().upper()
 
 
@@ -101,11 +119,11 @@ def scale_rgb(
 
 def decode_status_dump(hex_frame: str) -> DeviceStatus | None:
     """Decode an A110 status dump frame, validating minimum length and CRC-16."""
-    cleaned = hex_frame.strip().upper()
+    cleaned = hex_frame.strip().replace(" ", "").upper()
     if not cleaned.startswith("A110"):
         return None
     try:
-        raw = bytes.fromhex(cleaned)
+        raw = _parse_hex_bytes(cleaned, label="Status dump")
     except ValueError:
         return None
     # Minimum 14 payload bytes (indices 0..13 including RGB at 11..13) + 2 CRC bytes.
@@ -123,10 +141,7 @@ def decode_status_dump(hex_frame: str) -> DeviceStatus | None:
 
 def validate_raw_hex(hex_data: str, max_bytes: int = MAX_RAW_HEX_BYTES) -> str:
     """Validate and normalize a raw hexadecimal command payload."""
-    cleaned = hex_data.strip().replace(" ", "").upper()
-    if not cleaned:
-        raise ValueError("Hex payload cannot be empty")
-    raw = bytes.fromhex(cleaned)
+    raw = _parse_hex_bytes(hex_data, label="Hex payload")
     if len(raw) > max_bytes:
         raise ValueError(f"Hex payload exceeds maximum length of {max_bytes} bytes")
-    return cleaned
+    return raw.hex().upper()

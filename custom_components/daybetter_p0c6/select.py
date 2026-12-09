@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from homeassistant.components.select import SelectEntity
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DayBetterConfigEntry
 from .const import DOMAIN
 from .coordinator import DayBetterDataUpdateCoordinator
-from .entity import DayBetterEntity
+from .entity import DayBetterEntity, async_setup_device_entities
 
 
 async def async_setup_entry(
@@ -16,23 +16,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up DayBetter effect category and effect select entities."""
-    coordinator = entry.runtime_data
-    known_ids: set[int] = set()
-
-    @callback
-    def _async_add_new_entities() -> None:
-        new_ids = sorted(set(coordinator.data or {}) - known_ids)
-        if not new_ids:
-            return
-        known_ids.update(new_ids)
-        entities: list[SelectEntity] = []
-        for device_id in new_ids:
-            entities.append(DayBetterEffectCategorySelect(coordinator, device_id))
-            entities.append(DayBetterEffectSelect(coordinator, device_id))
-        async_add_entities(entities)
-
-    _async_add_new_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
+    async_setup_device_entities(
+        entry,
+        async_add_entities,
+        lambda coordinator, device_id: (
+            DayBetterEffectCategorySelect(coordinator, device_id),
+            DayBetterEffectSelect(coordinator, device_id),
+        ),
+    )
 
 
 class _DayBetterEffectSelectBase(DayBetterEntity, SelectEntity):
@@ -109,12 +100,10 @@ class DayBetterEffectSelect(_DayBetterEffectSelectBase):
         category = self._active_category()
         if device is None or not category or not device.effect:
             return None
-        prefix = f"{category}: "
-        if device.effect.startswith(prefix):
-            scene = device.effect.removeprefix(prefix)
-            catalog = self.coordinator.get_effect_catalog(device.mold_pid)
-            if scene in catalog.by_category.get(category, {}):
-                return scene
+        catalog = self.coordinator.get_effect_catalog(device.mold_pid)
+        meta = catalog.flat_meta.get(device.effect)
+        if meta is not None and meta[0] == category:
+            return meta[1]
         return None
 
     async def async_select_option(self, option: str) -> None:

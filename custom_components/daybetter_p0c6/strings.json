@@ -72,10 +72,6 @@
       "name": "Send raw hex command",
       "description": "Send a raw hex command frame to a DayBetter lamp over the cloud WebSocket.",
       "fields": {
-        "entity_id": {
-          "name": "Entity",
-          "description": "Target DayBetter light entity (or entities)."
-        },
         "hex_data": {
           "name": "Hex data",
           "description": "Hexadecimal command frame to send (e.g. A0100401E0E1)."

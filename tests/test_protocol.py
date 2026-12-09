@@ -126,3 +126,25 @@ def test_validate_raw_hex_enforces_non_empty_valid_and_max_bytes() -> None:
         validate_raw_hex("NOT_HEX")
     with pytest.raises(ValueError):
         validate_raw_hex("AA" * 513, max_bytes=512)
+    with pytest.raises(ValueError, match="control whitespace"):
+        validate_raw_hex("A0\n10\t0401E0E1")
+
+
+def test_ensure_crc16_rejects_control_whitespace_and_mismatched_a0_lengths() -> None:
+    with pytest.raises(ValueError, match="control whitespace"):
+        ensure_crc16("A0\n09\t042270FF")
+
+    # Exact expected_len payload (no CRC yet) gets CRC appended cleanly
+    assert ensure_crc16("a0 09 04 22") == "A009042270FF"
+
+    # Length header < 3 is invalid
+    with pytest.raises(ValueError, match="Invalid 0xA0 frame length header"):
+        ensure_crc16("A0090201")
+
+    # expected_len=4, but 5 bytes supplied (not 4 and not 4+2=6)
+    with pytest.raises(ValueError, match="does not match header length"):
+        ensure_crc16("A009042200")
+
+    # expected_len=4, but 7 bytes supplied
+    with pytest.raises(ValueError, match="does not match header length"):
+        ensure_crc16("A0090422001122")

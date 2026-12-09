@@ -1,17 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
-from homeassistant.components.light import LightEntityFeature
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import ATTR_ENTITY_ID, Platform
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    LightEntityFeature,
+)
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr, entity_platform
 import pytest
+import voluptuous as vol
 
 from custom_components.daybetter_p0c6 import (
-    async_setup,
+    async_remove_config_entry_device,
     async_setup_entry,
     async_unload_entry,
 )
@@ -41,23 +43,6 @@ from custom_components.daybetter_p0c6.select import (
     DayBetterEffectSelect,
     async_setup_entry as async_setup_select,
 )
-
-
-@dataclass
-class _FakeEntityEntry:
-    entity_id: str
-    platform: str
-    domain: str
-    unique_id: str
-    config_entry_id: str | None
-
-
-class _FakeEntityRegistry:
-    def __init__(self, entries: dict[str, _FakeEntityEntry]) -> None:
-        self._entries = entries
-
-    def async_get(self, entity_id: str) -> _FakeEntityEntry | None:
-        return self._entries.get(entity_id)
 
 
 def _make_device(device_id: int = 100001) -> DayBetterDevice:
@@ -118,6 +103,7 @@ def test_entities_handle_none_data_and_missing_device_safely() -> None:
     assert cat_select.current_option == "Classic"
     assert eff_select.current_option == "Flow"
     assert speed_num.native_value == 60.0
+    assert light.device_info is not None
     assert ("mac", "AA:BB:CC:DD:EE:02") in light.device_info.connections
     assert ("bluetooth", "AA:BB:CC:DD:EE:01") in light.device_info.connections
 
@@ -173,13 +159,12 @@ async def test_platforms_dynamically_add_newly_discovered_devices() -> None:
     assert len(added_numbers) == 2
 
 
-async def test_send_raw_command_rejects_non_light_and_unloaded_entries(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_send_raw_command_registered_as_light_entity_service() -> None:
     hass = HomeAssistant()
-    await async_setup(hass, {})
-
     coordinator = _make_coordinator_with_data({100001: _make_device(100001)})
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+
     sent: list[tuple[int, str]] = []
 
     async def _fake_send(device_id: int, hex_data: str) -> None:
@@ -187,59 +172,78 @@ async def test_send_raw_command_rejects_non_light_and_unloaded_entries(
 
     coordinator.async_send_raw_command = _fake_send  # type: ignore[method-assign]
 
-    loaded_entry = ConfigEntry(entry_id="e1", state=ConfigEntryState.LOADED)
-    loaded_entry.runtime_data = coordinator
-    unloaded_entry = ConfigEntry(entry_id="e2", state=ConfigEntryState.SETUP_ERROR)
-    hass.config_entries.add_entry(loaded_entry)
-    hass.config_entries.add_entry(unloaded_entry)
+    added_lights: list[DayBetterLightEntity] = []
+    await async_setup_light(hass, entry, lambda ents: added_lights.extend(ents))
 
-    registry = _FakeEntityRegistry(
-        {
-            "light.lamp_1": _FakeEntityEntry(
-                "light.lamp_1", DOMAIN, Platform.LIGHT, f"{DOMAIN}_100001", "e1"
-            ),
-            "number.lamp_1_speed": _FakeEntityEntry(
-                "number.lamp_1_speed",
-                DOMAIN,
-                Platform.NUMBER,
-                f"{DOMAIN}_100001_effect_speed",
-                "e1",
-            ),
-            "light.lamp_2": _FakeEntityEntry(
-                "light.lamp_2", DOMAIN, Platform.LIGHT, f"{DOMAIN}_100002", "e2"
-            ),
-        }
-    )
-    monkeypatch.setattr(
-        "custom_components.daybetter_p0c6.er.async_get", lambda _hass: registry
-    )
+    platform = entity_platform.async_get_current_platform()
+    assert SERVICE_SEND_RAW_COMMAND in platform.registered_services
+    schema_dict, method_name = platform.registered_services[SERVICE_SEND_RAW_COMMAND]
+    assert method_name == "async_send_raw_command"
 
-    # Valid light call works
-    await hass.services.async_call(
-        DOMAIN,
-        SERVICE_SEND_RAW_COMMAND,
-        {ATTR_ENTITY_ID: "light.lamp_1", ATTR_HEX_DATA: "A0100401E0E1"},
-    )
+    validator = vol.Schema(schema_dict)
+    validated = validator({ATTR_HEX_DATA: "a0 10 04 01 e0 e1"})
+    assert validated == {ATTR_HEX_DATA: "A0100401E0E1"}
+
+    # Control whitespace or non-hex rejected up front by service schema
+    with pytest.raises(vol.Invalid):
+        validator({ATTR_HEX_DATA: "A0\n10\t0401E0E1"})
+    with pytest.raises(vol.Invalid):
+        validator({ATTR_HEX_DATA: "NOT_HEX"})
+
+    await added_lights[0].async_send_raw_command(validated[ATTR_HEX_DATA])
     assert sent == [(100001, "A0100401E0E1")]
 
-    # Non-light entity from same domain raises clean HomeAssistantError (not ValueError)
-    with pytest.raises(HomeAssistantError, match="not a daybetter_p0c6 light entity"):
-        await hass.services.async_call(
-            DOMAIN,
-            SERVICE_SEND_RAW_COMMAND,
-            {ATTR_ENTITY_ID: "number.lamp_1_speed", ATTR_HEX_DATA: "A0100401E0E1"},
-        )
 
-    # Unloaded config entry raises clean HomeAssistantError (not AttributeError on runtime_data)
-    with pytest.raises(HomeAssistantError, match="not loaded"):
-        await hass.services.async_call(
-            DOMAIN,
-            SERVICE_SEND_RAW_COMMAND,
-            {ATTR_ENTITY_ID: "light.lamp_2", ATTR_HEX_DATA: "A0100401E0E1"},
-        )
+async def test_light_turn_on_rereads_device_and_number_rounds_speed() -> None:
+    device = _make_device(100001)
+    device.is_on = False
+    device.rgb_color = (10, 20, 30)
+    coordinator = _make_coordinator_with_data({100001: device})
+
+    recorded_rgb: list[tuple[int, tuple[int, int, int], int | None]] = []
+    recorded_speed: list[tuple[int, int]] = []
+
+    async def _fake_power(device_id: int, is_on: bool) -> None:
+        # Simulate a status dump updating RGB while power command was in flight
+        updated = _make_device(device_id)
+        updated.is_on = is_on
+        updated.rgb_color = (50, 100, 150)
+        coordinator.data[device_id] = updated
+
+    async def _fake_rgb(
+        device_id: int, rgb: tuple[int, int, int], brightness: int | None = None
+    ) -> None:
+        recorded_rgb.append((device_id, rgb, brightness))
+
+    async def _fake_speed(device_id: int, speed: int) -> None:
+        recorded_speed.append((device_id, speed))
+
+    coordinator.async_set_power = _fake_power  # type: ignore[method-assign]
+    coordinator.async_set_rgb = _fake_rgb  # type: ignore[method-assign]
+    coordinator.async_set_effect_speed = _fake_speed  # type: ignore[method-assign]
+
+    light = DayBetterLightEntity(coordinator, 100001)
+    await light.async_turn_on(**{ATTR_BRIGHTNESS: 128})
+    assert recorded_rgb == [(100001, (50, 100, 150), 128)]
+
+    speed_num = DayBetterEffectSpeedNumber(coordinator, 100001)
+    await speed_num.async_set_native_value(49.9)
+    assert recorded_speed == [(100001, 50)]
 
 
-async def test_setup_entry_and_unload_entry_respect_unload_ok(
+def test_select_current_option_supports_colon_in_category() -> None:
+    device = _make_device(100001)
+    device.effect_category = "Moods: Night"
+    device.effect = "Moods: Night: Calm"
+    coordinator = _make_coordinator_with_data({100001: device})
+    coordinator.effects_by_pid["P0C6"] = EffectCatalog.from_categories(
+        {"Moods: Night": {"Calm": "A0090428F0F8"}}
+    )
+    eff_select = DayBetterEffectSelect(coordinator, 100001)
+    assert eff_select.current_option == "Calm"
+
+
+async def test_setup_entry_unload_and_remove_stale_device(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     hass = HomeAssistant()
@@ -276,14 +280,21 @@ async def test_setup_entry_and_unload_entry_respect_unload_ok(
 
     assert await async_setup_entry(hass, entry) is True
     assert ws_started is True
+    # Only the EVENT_HOMEASSISTANT_STOP unsub callback is registered (no duplicate WS stop)
+    assert len(entry.on_unload_callbacks) == 1
 
-    # Failed unload must NOT stop WebSocket or remove domain service
+    # Active device cannot be removed; stale device can be removed
+    active_dev = dr.DeviceEntry(identifiers={(DOMAIN, "100001")})
+    stale_dev = dr.DeviceEntry(identifiers={(DOMAIN, "999999")})
+    assert await async_remove_config_entry_device(hass, entry, active_dev) is False
+    assert await async_remove_config_entry_device(hass, entry, stale_dev) is True
+
+    # Failed unload must NOT stop WebSocket
     hass.config_entries.unload_result = False
     assert await async_unload_entry(hass, entry) is False
     assert ws_stopped == 0
-    assert hass.services.has_service(DOMAIN, SERVICE_SEND_RAW_COMMAND) is True
 
-    # Successful unload stops WebSocket
+    # Successful unload stops WebSocket exactly once
     hass.config_entries.unload_result = True
     assert await async_unload_entry(hass, entry) is True
     assert ws_stopped == 1

@@ -136,6 +136,13 @@ def _install_ha_stubs() -> None:
             self.tasks.append(task)
             return task
 
+        def async_create_task(
+            self, target: Any, name: str | None = None
+        ) -> asyncio.Task[Any]:
+            task = asyncio.create_task(target, name=name)
+            self.tasks.append(task)
+            return task
+
     def callback(func: _T) -> _T:
         return func
 
@@ -315,11 +322,41 @@ def _install_ha_stubs() -> None:
         manufacturer: str | None = None
         model: str | None = None
 
+    @dataclass
+    class DeviceEntry:
+        identifiers: set[tuple[str, str]] = field(default_factory=set)
+
     dr.DeviceInfo = DeviceInfo
+    dr.DeviceEntry = DeviceEntry
     sys.modules["homeassistant.helpers.device_registry"] = dr
+
+    entity_mod = types.ModuleType("homeassistant.helpers.entity")
+
+    class Entity:
+        _attr_device_info: DeviceInfo | None = None
+
+        @property
+        def device_info(self) -> DeviceInfo | None:
+            return self._attr_device_info
+
+    entity_mod.Entity = Entity
+    sys.modules["homeassistant.helpers.entity"] = entity_mod
 
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     entity_platform.AddEntitiesCallback = Any
+
+    class _FakeEntityPlatform:
+        def __init__(self) -> None:
+            self.registered_services: dict[str, tuple[Any, str]] = {}
+
+        def async_register_entity_service(
+            self, name: str, schema: Any, func: str
+        ) -> None:
+            self.registered_services[name] = (schema, func)
+
+    _current_platform = _FakeEntityPlatform()
+    entity_platform.EntityPlatform = _FakeEntityPlatform
+    entity_platform.async_get_current_platform = lambda: _current_platform
     sys.modules["homeassistant.helpers.entity_platform"] = entity_platform
 
     update_coordinator = types.ModuleType("homeassistant.helpers.update_coordinator")
@@ -372,7 +409,7 @@ def _install_ha_stubs() -> None:
 
             return _remove
 
-    class CoordinatorEntity(Generic[_T]):
+    class CoordinatorEntity(Entity, Generic[_T]):
         def __init__(self, coordinator: _T) -> None:
             self.coordinator = coordinator
 

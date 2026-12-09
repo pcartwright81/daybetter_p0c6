@@ -37,8 +37,9 @@ Copy `custom_components/daybetter_p0c6` into your Home Assistant `config/custom_
 
 ```yaml
 action: daybetter_p0c6.send_raw_command
-data:
+target:
   entity_id: light.desk_lamp
+data:
   hex_data: "A0100401E0E1"
 ```
 

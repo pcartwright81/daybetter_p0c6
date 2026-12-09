@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
+import re
 from typing import Any
 
 import aiohttp
@@ -31,6 +32,18 @@ _LOGGER = logging.getLogger(__name__)
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
 _EDITION_CONCURRENCY = 5
 _AUTH_ERROR_CODES = frozenset({401, 403, 1001, 1002, 1003, 1004, 10001, 10002})
+_AUTH_MSG_RE = re.compile(
+    r"\b("
+    r"unauthorized"
+    r"|invalid\s+token"
+    r"|token\s+(?:expired|invalid|error|missing)"
+    r"|not\s+logged\s+in"
+    r"|please\s+log\s*in"
+    r"|auth(?:entication)?\s+(?:failed|error|invalid|expired)"
+    r")\b",
+    re.IGNORECASE,
+)
+_INVALID_MACS = frozenset({"000000000000", "FFFFFFFFFFFF"})
 _MODEL_CLASS_NAMES: dict[int, str] = {
     4: "Landscapes",
     5: "Life",
@@ -47,12 +60,14 @@ class EffectCatalog:
 
     by_category: dict[str, dict[str, str]]
     flat: dict[str, str]
+    flat_meta: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     @classmethod
     def from_categories(cls, raw: dict[str, dict[str, str]]) -> EffectCatalog:
         """Build a sorted EffectCatalog from {category: {name: HEX}}."""
         sorted_categories: dict[str, dict[str, str]] = {}
         flat: dict[str, str] = {}
+        flat_meta: dict[str, tuple[str, str]] = {}
         for category in sorted(raw):
             items = raw[category]
             if not items:
@@ -60,8 +75,10 @@ class EffectCatalog:
             sorted_items = dict(sorted(items.items(), key=lambda kv: kv[0].lower()))
             sorted_categories[category] = sorted_items
             for name, order in sorted_items.items():
-                flat[f"{category}: {name}"] = order
-        return cls(by_category=sorted_categories, flat=flat)
+                flat_key = f"{category}: {name}"
+                flat[flat_key] = order
+                flat_meta[flat_key] = (category, name)
+        return cls(by_category=sorted_categories, flat=flat, flat_meta=flat_meta)
 
     @property
     def categories(self) -> list[str]:
@@ -73,7 +90,7 @@ class EffectCatalog:
         return list(self.by_category.get(category, ()))
 
 
-EMPTY_EFFECT_CATALOG = EffectCatalog({}, {})
+EMPTY_EFFECT_CATALOG = EffectCatalog({}, {}, {})
 
 
 class DayBetterError(Exception):
@@ -147,8 +164,14 @@ def _safe_int(value: Any, default: int = 0) -> int:
 def _normalize_mac(value: Any) -> str | None:
     if not value or not isinstance(value, str):
         return None
-    cleaned = value.strip()
-    return cleaned or None
+    hex_only = value.strip().replace(":", "").replace("-", "").upper()
+    if (
+        len(hex_only) != 12
+        or any(ch not in _HEX_CHARS for ch in hex_only)
+        or hex_only in _INVALID_MACS
+    ):
+        return None
+    return ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))
 
 
 def _is_auth_failure(code: Any, message: str) -> bool:
@@ -158,11 +181,7 @@ def _is_auth_failure(code: Any, message: str) -> bool:
         numeric_code = None
     if numeric_code in _AUTH_ERROR_CODES:
         return True
-    lowered = message.lower()
-    return any(
-        needle in lowered
-        for needle in ("token", "unauthorized", "auth", "login", "expired")
-    )
+    return bool(_AUTH_MSG_RE.search(message))
 
 
 class DayBetterApiClient:
@@ -193,6 +212,10 @@ class DayBetterApiClient:
             "User-Agent": USER_AGENT,
         }
         if include_auth and self._token:
+            if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in self._token):
+                raise DayBetterAuthError(
+                    "Invalid request header: token contains disallowed characters"
+                )
             headers["Authorization"] = self._token
         return headers
 
@@ -236,8 +259,8 @@ class DayBetterApiClient:
                 f"Connection error calling {endpoint}: {err}"
             ) from err
         except ValueError as err:
-            raise DayBetterAuthError(
-                f"Invalid request header or parameter for {endpoint}"
+            raise DayBetterError(
+                f"Invalid request parameter for {endpoint}: {err}"
             ) from err
 
         if not isinstance(body, dict):
@@ -450,6 +473,10 @@ class DayBetterApiClient:
             return_exceptions=True,
         )
 
+        for result in (classes_res, classics_res, rhythms_res):
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+
         for label, result in (
             ("model classes", classes_res),
             ("classic scenes", classics_res),
@@ -494,6 +521,9 @@ class DayBetterApiClient:
                 *(_fetch_edition(mc) for mc in classes),
                 return_exceptions=True,
             )
+            for res in edition_results:
+                if isinstance(res, BaseException) and not isinstance(res, Exception):
+                    raise res
             for res in edition_results:
                 if isinstance(res, DayBetterAuthError):
                     raise res

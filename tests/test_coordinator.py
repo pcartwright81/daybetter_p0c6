@@ -152,7 +152,8 @@ async def test_ws_inbound_availability_and_acks_do_not_reset_poll_timer() -> Non
     )
     assert coordinator.data[100002].online is True
     assert coordinator.updated_count == initial_set_updated
-    assert coordinator.listener_notified_count >= 1
+    notified_after_online = coordinator.listener_notified_count
+    assert notified_after_online >= 1
 
     coordinator.handle_ws_message(
         json.dumps(
@@ -167,6 +168,7 @@ async def test_ws_inbound_availability_and_acks_do_not_reset_poll_timer() -> Non
     )
     assert coordinator.data[100002].online is True
 
+    # Non-status-dump ACK updates last_ack without triggering redundant listener fan-out
     coordinator.handle_ws_message(
         json.dumps(
             {
@@ -179,10 +181,12 @@ async def test_ws_inbound_availability_and_acks_do_not_reset_poll_timer() -> Non
         )
     )
     assert coordinator.data[100002].last_ack == "A1040401A119"
+    assert coordinator.listener_notified_count == notified_after_online
 
 
 async def test_ws_command_dispatch_rgb_effect_speed_and_raw() -> None:
     coordinator, _, ws = await _make_coordinator()
+    await asyncio.sleep(0)
     ws.sent_json.clear()
 
     await coordinator.async_set_rgb(100002, (0x66, 0x66, 0xFF), brightness=255)
@@ -222,6 +226,7 @@ async def test_ws_command_dispatch_rgb_effect_speed_and_raw() -> None:
 
 async def test_brightness_zero_preserved_and_speed_guards() -> None:
     coordinator, _, ws = await _make_coordinator()
+    await asyncio.sleep(0)
     ws.sent_json.clear()
 
     # Zero brightness must not jump to 255 on subsequent RGB update
@@ -250,6 +255,7 @@ async def test_brightness_zero_preserved_and_speed_guards() -> None:
 
 async def test_ws_power_fallback_to_rest_and_status_dump_parsing() -> None:
     coordinator, api, ws = await _make_coordinator()
+    await asyncio.sleep(0)
     ws.sent_json.clear()
 
     await coordinator.async_set_power(100002, True)
@@ -284,14 +290,21 @@ async def test_ws_power_fallback_to_rest_and_status_dump_parsing() -> None:
     assert device.rgb_color == (255, 15, 231)
 
 
-async def test_empty_catalog_not_cached_and_topic_pruning() -> None:
+async def test_empty_catalog_cooldown_and_topic_pruning() -> None:
     coordinator, api, ws = await _make_coordinator(empty_catalog=True)
+    await asyncio.sleep(0)
     assert api.effects_calls == 1
     assert "P0C6" not in coordinator.effects_by_pid
 
-    # Subsequent refresh retries and caches once non-empty
+    # Immediate refresh within cooldown does NOT hammer the API
     api.empty_catalog = False
     coordinator.data = await coordinator._async_update_data()
+    assert api.effects_calls == 1
+
+    # Once cooldown expires, subsequent refresh retries and caches non-empty catalog
+    coordinator._catalog_retry_after["P0C6"] = 0.0
+    coordinator.data = await coordinator._async_update_data()
+    await asyncio.sleep(0)
     assert api.effects_calls == 2
     assert "P0C6" in coordinator.effects_by_pid
 
@@ -299,6 +312,7 @@ async def test_empty_catalog_not_cached_and_topic_pruning() -> None:
     ws.sent_json.clear()
     api.devices.clear()
     coordinator.data = await coordinator._async_update_data()
+    await asyncio.sleep(0)
     assert coordinator._topic_to_device_id == {}
     assert any(
         msg.get("type") == 1 and msg.get("topic") == "DEVTOPIC0002"
@@ -306,13 +320,18 @@ async def test_empty_catalog_not_cached_and_topic_pruning() -> None:
     )
 
 
-async def test_update_preserves_runtime_state_and_caches_effects() -> None:
+async def test_update_reuses_device_in_place_preserving_concurrent_mutations() -> None:
     coordinator, api, _ = await _make_coordinator()
+    await asyncio.sleep(0)
+    original_device = coordinator.data[100002]
     await coordinator.async_set_rgb(100002, (0x99, 0x33, 0xFF), brightness=200)
     assert api.effects_calls == 1
 
     refreshed = await coordinator._async_update_data()
+    await asyncio.sleep(0)
     assert api.effects_calls == 1
+    # Same DayBetterDevice instance reused in place so in-flight commands never mutate stale copies
+    assert refreshed[100002] is original_device
     assert refreshed[100002].rgb_color == (0x99, 0x33, 0xFF)
     assert refreshed[100002].brightness == 200
 
@@ -325,6 +344,9 @@ async def test_ws_heartbeat_failure_does_not_kill_loop_and_401_triggers_reauth(
     )
     monkeypatch.setattr(
         "custom_components.daybetter_p0c6.websocket.WS_RECONNECT_MIN_DELAY", 0.01
+    )
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_RECONNECT_MAX_DELAY", 0.05
     )
 
     attempts = 0
@@ -380,3 +402,145 @@ async def test_ws_heartbeat_failure_does_not_kill_loop_and_401_triggers_reauth(
         redact_token("err wss://a.dbiot.org/iot/abc", "abc")
         == "err wss://a.dbiot.org/iot/[REDACTED]"
     )
+    # Path-pattern redaction works even if yarl normalizes percent encoding differently
+    assert (
+        redact_token("err wss://a.dbiot.org/iot/base64+tok=en==", "different")
+        == "err wss://a.dbiot.org/iot/[REDACTED]"
+    )
+
+
+async def test_ws_send_timeout_redacts_token_and_message_callback_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_SEND_TIMEOUT", 0.02
+    )
+    coordinator, api, _ = await _make_coordinator()
+    await asyncio.sleep(0)
+    api.token = "super_secret_tok"
+
+    class _HangingSendWs(_FakeWebSocket):
+        async def send_json(self, data: dict[str, Any]) -> None:
+            await asyncio.sleep(5)
+
+    hanging_ws = _HangingSendWs()
+    coordinator.ws_client._ws = hanging_ws  # type: ignore[assignment]
+
+    with pytest.raises(HomeAssistantError, match="Failed to send"):
+        await coordinator.ws_client.async_send_json({"type": 2})
+    assert hanging_ws.closed is True
+
+    # Token inside send error message is redacted
+    leaking_ws = _FakeWebSocket(
+        fail_send_json=RuntimeError("boom wss://a.dbiot.org/iot/super_secret_tok")
+    )
+    coordinator.ws_client._ws = leaking_ws  # type: ignore[assignment]
+    with pytest.raises(HomeAssistantError) as exc_info:
+        await coordinator.ws_client.async_send_json({"type": 2})
+    assert "super_secret_tok" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    # Unhandled exception in on_message callback does NOT tear down the WebSocket
+    received: list[str] = []
+
+    def _flaky_on_message(raw: str) -> None:
+        received.append(raw)
+        if raw == "boom":
+            raise RuntimeError("listener bug")
+
+    class _Msg:
+        def __init__(self, data: str) -> None:
+            self.type = aiohttp.WSMsgType.TEXT
+            self.data = data
+
+    class _SingleSession:
+        def ws_connect(self, url: str, **kwargs: Any) -> Any:
+            return _FakeWebSocket(messages=[_Msg("boom"), _Msg("after")])
+
+    ws_client = coordinator.ws_client
+    ws_client._session = _SingleSession()  # type: ignore[assignment]
+    ws_client._on_message = _flaky_on_message
+    ws_client._stop_event.clear()
+
+    async def _stop_after_first_loop(coro: Any, timeout: float) -> Any:
+        coro.close()
+        ws_client._stop_event.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.asyncio.wait_for",
+        _stop_after_first_loop,
+    )
+    await ws_client._async_ws_loop()
+    assert received == ["boom", "after"]
+
+
+async def test_ws_immediate_disconnect_escalates_backoff_and_stop_handles_errored_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_RECONNECT_MIN_DELAY", 1.0
+    )
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_RECONNECT_MAX_DELAY", 8.0
+    )
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_HEALTHY_CONNECTION_SECONDS", 30.0
+    )
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.random.uniform", lambda _a, _b: 1.0
+    )
+
+    recorded_sleeps: list[float] = []
+    attempts = 0
+
+    class _ImmediateCloseSession:
+        def ws_connect(self, url: str, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            return _FakeWebSocket(messages=[])
+
+    async def _fake_wait_for(coro: Any, timeout: float) -> Any:
+        coro.close()
+        recorded_sleeps.append(timeout)
+        if len(recorded_sleeps) >= 3:
+            coordinator.ws_client._stop_event.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.asyncio.wait_for", _fake_wait_for
+    )
+
+    api = _FakeApi()
+    coordinator = DayBetterDataUpdateCoordinator(
+        hass=HomeAssistant(),
+        config_entry=ConfigEntry(),
+        api=api,  # type: ignore[arg-type]
+        session=_ImmediateCloseSession(),  # type: ignore[arg-type]
+        user_group=1000001,
+    )
+    await coordinator.ws_client._async_ws_loop()
+    assert attempts == 3
+    assert recorded_sleeps == [1.0, 2.0, 4.0]
+
+    # async_stop must NOT raise even if _ws_task previously crashed with an exception
+    async def _boom() -> None:
+        raise RuntimeError("background failure")
+
+    coordinator.ws_client._ws_task = asyncio.create_task(_boom())
+    await asyncio.sleep(0)
+    await coordinator.ws_client.async_stop()
+    assert coordinator.ws_client._ws_task is None
+
+
+async def test_category_with_colon_delimiter_resolves_via_flat_meta() -> None:
+    coordinator, _, ws = await _make_coordinator()
+    await asyncio.sleep(0)
+    ws.sent_json.clear()
+
+    coordinator.effects_by_pid["P0C6"] = EffectCatalog.from_categories(
+        {"Moods: Night": {"Calm": "A0090428F0F8"}}
+    )
+    await coordinator.async_set_effect(100002, "Moods: Night: Calm")
+    assert coordinator.data[100002].effect == "Moods: Night: Calm"
+    assert coordinator.data[100002].effect_category == "Moods: Night"

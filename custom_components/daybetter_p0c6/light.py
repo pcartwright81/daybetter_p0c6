@@ -10,13 +10,23 @@ from homeassistant.components.light import (
     LightEntity,
     LightEntityFeature,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv, entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+import voluptuous as vol
 
 from . import DayBetterConfigEntry
-from .const import DOMAIN
+from .const import ATTR_HEX_DATA, DOMAIN, MAX_RAW_HEX_BYTES, SERVICE_SEND_RAW_COMMAND
 from .coordinator import DayBetterDataUpdateCoordinator
-from .entity import DayBetterEntity
+from .entity import DayBetterEntity, async_setup_device_entities
+from .protocol import validate_raw_hex
+
+
+def _validate_hex_schema(value: str) -> str:
+    try:
+        return validate_raw_hex(value, max_bytes=MAX_RAW_HEX_BYTES)
+    except ValueError as err:
+        raise vol.Invalid(str(err)) from err
 
 
 async def async_setup_entry(
@@ -24,22 +34,19 @@ async def async_setup_entry(
     entry: DayBetterConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up DayBetter light entities and listen for dynamically added devices."""
-    coordinator = entry.runtime_data
-    known_ids: set[int] = set()
+    """Set up DayBetter light entities and register light entity services."""
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_SEND_RAW_COMMAND,
+        {vol.Required(ATTR_HEX_DATA): vol.All(cv.string, _validate_hex_schema)},
+        "async_send_raw_command",
+    )
 
-    @callback
-    def _async_add_new_entities() -> None:
-        new_ids = sorted(set(coordinator.data or {}) - known_ids)
-        if not new_ids:
-            return
-        known_ids.update(new_ids)
-        async_add_entities(
-            DayBetterLightEntity(coordinator, device_id) for device_id in new_ids
-        )
-
-    _async_add_new_entities()
-    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
+    async_setup_device_entities(
+        entry,
+        async_add_entities,
+        lambda coordinator, device_id: (DayBetterLightEntity(coordinator, device_id),),
+    )
 
 
 class DayBetterLightEntity(DayBetterEntity, LightEntity):
@@ -107,6 +114,7 @@ class DayBetterLightEntity(DayBetterEntity, LightEntity):
             or (effect is None and rgb_color is None and brightness is None)
         ):
             await self.coordinator.async_set_power(self._device_id, True)
+            device = self._device
 
         if effect is not None:
             await self.coordinator.async_set_effect(self._device_id, effect)
@@ -126,3 +134,7 @@ class DayBetterLightEntity(DayBetterEntity, LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the lamp."""
         await self.coordinator.async_set_power(self._device_id, False)
+
+    async def async_send_raw_command(self, hex_data: str) -> None:
+        """Send a raw hex command frame to this lamp over WebSocket."""
+        await self.coordinator.async_send_raw_command(self._device_id, hex_data)

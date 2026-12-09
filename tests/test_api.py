@@ -330,10 +330,18 @@ async def test_malformed_json_and_header_value_errors() -> None:
     with pytest.raises(DayBetterError, match="Unexpected JSON payload type"):
         await client.async_get_devices(1000001)
 
-    header_err_session = _FakeSession({}, post_error=ValueError("newline in header"))
+    header_err_session = _FakeSession({})
     bad_client = DayBetterApiClient(header_err_session, token="bad\ntoken")  # type: ignore[arg-type]
     with pytest.raises(DayBetterAuthError, match="Invalid request header"):
         await bad_client.async_get_app_user()
+    assert header_err_session.calls == []
+
+    # Unrelated ValueError inside session.post must NOT trigger DayBetterAuthError
+    param_err_session = _FakeSession({}, post_error=ValueError("invalid json value"))
+    ok_client = DayBetterApiClient(param_err_session, token="tok_live")  # type: ignore[arg-type]
+    with pytest.raises(DayBetterError) as exc_info:
+        await ok_client.async_get_devices(1000001)
+    assert not isinstance(exc_info.value, DayBetterAuthError)
 
 
 async def test_auth_errors_raise_daybetter_auth_error() -> None:
@@ -343,9 +351,13 @@ async def test_auth_errors_raise_daybetter_auth_error() -> None:
                 {"code": 401, "message": "token expired", "data": None},
                 status=401,
             ),
-            ENDPOINT_GET_DEVICE: _FakeResponse(
-                {"code": 0, "message": "something failed", "data": None}
-            ),
+            ENDPOINT_GET_DEVICE: [
+                _FakeResponse({"code": 0, "message": "something failed", "data": None}),
+                _FakeResponse({"code": 0, "message": "request expired", "data": None}),
+                _FakeResponse(
+                    {"code": 0, "message": "too many login attempts", "data": None}
+                ),
+            ],
         }
     )
     client = DayBetterApiClient(session, token="expired")  # type: ignore[arg-type]
@@ -353,5 +365,64 @@ async def test_auth_errors_raise_daybetter_auth_error() -> None:
     with pytest.raises(DayBetterAuthError):
         await client.async_get_app_user()
 
-    with pytest.raises(DayBetterError):
-        await client.async_get_devices(1000001)
+    for _ in range(3):
+        with pytest.raises(DayBetterError) as exc_info:
+            await client.async_get_devices(1000001)
+        assert not isinstance(exc_info.value, DayBetterAuthError)
+
+
+async def test_get_devices_normalizes_and_filters_placeholder_macs() -> None:
+    session = _FakeSession(
+        {
+            ENDPOINT_GET_DEVICE: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "success",
+                    "data": [
+                        {
+                            "deviceId": 1,
+                            "deviceName": "DEV1",
+                            "deviceMac": "00:00:00:00:00:00",
+                            "deviceWlanMac": "aabb-ccdd-ee01",
+                        },
+                        {
+                            "deviceId": 2,
+                            "deviceName": "DEV2",
+                            "deviceMac": "FF:FF:FF:FF:FF:FF",
+                            "deviceWlanMac": "not-a-mac",
+                        },
+                    ],
+                }
+            )
+        }
+    )
+    client = DayBetterApiClient(session, token="tok_live")  # type: ignore[arg-type]
+    devices = await client.async_get_devices(1000001)
+    assert devices[0].mac is None
+    assert devices[0].wlan_mac == "AA:BB:CC:DD:EE:01"
+    assert devices[1].mac is None
+    assert devices[1].wlan_mac is None
+
+
+async def test_effect_catalog_propagates_cancelled_error_before_auth_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    client = DayBetterApiClient(_FakeSession({}), token="tok")  # type: ignore[arg-type]
+
+    async def _auth_fail(device_pid: str = "P0C6") -> list[dict[str, Any]]:
+        raise DayBetterAuthError("expired")
+
+    async def _cancel(device_pid: str = "P0C6") -> dict[str, str]:
+        raise asyncio.CancelledError
+
+    async def _ok(device_pid: str = "P0C6") -> dict[str, str]:
+        return {}
+
+    monkeypatch.setattr(client, "async_get_model_classes", _auth_fail)
+    monkeypatch.setattr(client, "async_get_classic_scenes", _cancel)
+    monkeypatch.setattr(client, "async_get_rhythm_effects", _ok)
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.async_get_effect_catalog("P0C6")

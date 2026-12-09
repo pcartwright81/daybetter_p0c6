@@ -42,14 +42,15 @@ STEP_OTP_SCHEMA = vol.Schema({vol.Required(CONF_OTP_CODE): str})
 
 
 def _is_valid_token(token: str) -> bool:
-    return bool(token) and not any(ch in token for ch in ("\r", "\n"))
+    return bool(token) and all(0x21 <= ord(ch) <= 0x7E for ch in token)
 
 
 def _is_valid_email(email: str) -> bool:
     local, sep, domain = email.partition("@")
-    return bool(
-        local and sep and "." in domain and not any(ch.isspace() for ch in email)
-    )
+    if not local or not sep or "@" in domain or any(ch.isspace() for ch in email):
+        return False
+    labels = domain.split(".")
+    return len(labels) >= 2 and all(labels)
 
 
 class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -104,6 +105,9 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "invalid_auth"
                 except DayBetterConnectionError:
                     errors["base"] = "cannot_connect"
+                except DayBetterError as err:
+                    _LOGGER.warning("DayBetter API error validating token: %s", err)
+                    errors["base"] = "cannot_connect"
                 except Exception:
                     _LOGGER.exception("Unexpected error validating DayBetter token")
                     errors["base"] = "unknown"
@@ -132,8 +136,8 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
                     await client.async_request_email_otp(email)
                 except DayBetterConnectionError:
                     errors["base"] = "cannot_connect"
-                except DayBetterError:
-                    _LOGGER.exception("Failed to request DayBetter OTP")
+                except DayBetterError as err:
+                    _LOGGER.warning("Failed to request DayBetter OTP: %s", err)
                     errors["base"] = "otp_request_failed"
                 except Exception:
                     _LOGGER.exception("Unexpected error requesting DayBetter OTP")
@@ -169,8 +173,8 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
                     errors["base"] = "invalid_auth"
                 except DayBetterConnectionError:
                     errors["base"] = "cannot_connect"
-                except DayBetterError:
-                    _LOGGER.exception("Failed to verify DayBetter OTP")
+                except DayBetterError as err:
+                    _LOGGER.warning("Failed to verify DayBetter OTP: %s", err)
                     errors["base"] = "invalid_auth"
                 except Exception:
                     _LOGGER.exception("Unexpected error verifying DayBetter OTP")

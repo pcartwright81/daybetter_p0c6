@@ -172,3 +172,28 @@ async def test_verify_otp_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
     flow._email = "alice@example.com"
     res = await flow.async_step_verify_otp({CONF_OTP_CODE: "000000"})
     assert res["errors"] == {"base": "invalid_auth"}
+
+
+async def test_strict_token_email_validation_and_token_api_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_components.daybetter_p0c6.api import DayBetterError
+
+    flow = _make_flow()
+    for bad_token in ("abc\x00def", "abc\tdef", "tok\u2603"):
+        res = await flow.async_step_token({CONF_TOKEN: bad_token})
+        assert res["errors"] == {"base": "invalid_auth"}
+
+    for bad_email in ("a@.", "a@b.", "a@.b", "a@b@c.com"):
+        res = await flow.async_step_email_otp({CONF_EMAIL: bad_email})
+        assert res["errors"] == {"base": "invalid_email"}
+
+    async def _api_err(self: Any) -> DayBetterUser:
+        raise DayBetterError("service busy")
+
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.config_flow.DayBetterApiClient.async_get_app_user",
+        _api_err,
+    )
+    res_api = await flow.async_step_token({CONF_TOKEN: "tok_valid"})
+    assert res_api["errors"] == {"base": "cannot_connect"}

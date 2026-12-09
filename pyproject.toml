@@ -1,6 +1,6 @@
 [project]
 name = "daybetter-p0c6"
-version = "0.2.0"
+version = "0.3.0"
 description = "Home Assistant custom integration for DayBetter P0C6 Wi-Fi Tap Lamps"
 readme = "README.md"
 requires-python = ">=3.12"

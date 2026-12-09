@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 import logging
+import random
+import re
 import time
 from typing import Any
 from urllib.parse import quote
@@ -19,15 +21,20 @@ from .const import (
     LANGUAGE_TYPE,
     SYSTEM_MODEL,
     USER_AGENT,
+    WS_CONNECT_TIMEOUT,
+    WS_HEALTHY_CONNECTION_SECONDS,
     WS_HEARTBEAT_INTERVAL,
     WS_RECEIVE_TIMEOUT,
     WS_RECONNECT_MAX_DELAY,
     WS_RECONNECT_MIN_DELAY,
+    WS_SEND_TIMEOUT,
     WS_SHUTDOWN_TIMEOUT,
     WS_URL_TEMPLATE,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_WS_TOKEN_PATH_RE = re.compile(r"(/iot/)[^\s'\"/?#]+", re.IGNORECASE)
 
 
 def _epoch_ms() -> int:
@@ -35,8 +42,8 @@ def _epoch_ms() -> int:
 
 
 def redact_token(text: str, *tokens: str | None) -> str:
-    """Replace any occurrences of sensitive token variants in log messages."""
-    redacted = text
+    """Replace sensitive token variants and WebSocket /iot/<token> paths in text."""
+    redacted = _WS_TOKEN_PATH_RE.sub(r"\1[REDACTED]", text)
     for token in tokens:
         if token:
             redacted = redacted.replace(token, "[REDACTED]")
@@ -65,8 +72,23 @@ class DayBetterWebSocketClient:
         self._ws_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._ws_send_lock = asyncio.Lock()
+        self._topic_sync_lock = asyncio.Lock()
         self._subscribed_topics: set[str] = set()
         self._disconnect_logged = False
+
+    def _redact_error(
+        self,
+        err: BaseException,
+        token: str | None = None,
+        encoded_token: str | None = None,
+    ) -> str:
+        active_token = token if token is not None else self._get_token()
+        active_encoded = (
+            encoded_token
+            if encoded_token is not None
+            else (quote(active_token, safe="") if active_token else None)
+        )
+        return redact_token(str(err), active_token, active_encoded)
 
     @property
     def is_connected(self) -> bool:
@@ -93,22 +115,37 @@ class DayBetterWebSocketClient:
         self._stop_event.set()
         ws = self._ws
         if ws is not None and not ws.closed:
-            with suppress(TimeoutError, Exception):
+            try:
                 async with asyncio.timeout(WS_SHUTDOWN_TIMEOUT):
-                    for topic in list(self._subscribed_topics):
-                        with suppress(HomeAssistantError):
-                            await self.async_unsubscribe_topic(topic)
+                    async with self._topic_sync_lock:
+                        for topic in list(self._subscribed_topics):
+                            with suppress(HomeAssistantError):
+                                await self.async_unsubscribe_topic(topic)
                     await ws.close()
+            except (TimeoutError, aiohttp.ClientError, OSError, RuntimeError) as err:
+                _LOGGER.debug(
+                    "Error during DayBetter WebSocket shutdown: %s",
+                    self._redact_error(err),
+                )
         self._subscribed_topics.clear()
-        if self._ws_task is not None:
-            self._ws_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._ws_task
-            self._ws_task = None
+
+        task = self._ws_task
+        self._ws_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as err:
+                _LOGGER.debug(
+                    "DayBetter WebSocket task exited with error before stop: %s",
+                    self._redact_error(err),
+                )
         self._ws = None
 
     async def _async_ws_loop(self) -> None:
-        backoff = WS_RECONNECT_MIN_DELAY
+        backoff = float(WS_RECONNECT_MIN_DELAY)
         while not self._stop_event.is_set():
             token = self._get_token()
             if not token:
@@ -125,17 +162,25 @@ class DayBetterWebSocketClient:
                 "User-Agent": USER_AGENT,
             }
             heartbeat_task: asyncio.Task[None] | None = None
+            connected_at: float | None = None
             try:
-                async with self._session.ws_connect(
-                    url,
-                    headers=headers,
-                    autoping=True,
-                    heartbeat=WS_HEARTBEAT_INTERVAL,
-                    receive_timeout=WS_RECEIVE_TIMEOUT,
-                ) as ws:
+                async with AsyncExitStack() as stack:
+                    async with asyncio.timeout(WS_CONNECT_TIMEOUT):
+                        ws = await stack.enter_async_context(
+                            self._session.ws_connect(
+                                url,
+                                headers=headers,
+                                autoping=True,
+                                heartbeat=WS_HEARTBEAT_INTERVAL,
+                                timeout=aiohttp.ClientWSTimeout(
+                                    ws_receive=WS_RECEIVE_TIMEOUT,
+                                    ws_close=WS_SHUTDOWN_TIMEOUT,
+                                ),
+                            )
+                        )
+                    connected_at = time.monotonic()
                     self._ws = ws
                     self._subscribed_topics.clear()
-                    backoff = WS_RECONNECT_MIN_DELAY
                     if self._disconnect_logged:
                         _LOGGER.info("Reconnected to DayBetter WebSocket")
                         self._disconnect_logged = False
@@ -152,7 +197,12 @@ class DayBetterWebSocketClient:
                         if self._stop_event.is_set():
                             break
                         if msg.type == aiohttp.WSMsgType.TEXT:
-                            self._on_message(msg.data)
+                            try:
+                                self._on_message(msg.data)
+                            except Exception:
+                                _LOGGER.exception(
+                                    "Unhandled error processing DayBetter WebSocket message"
+                                )
                         elif msg.type in (
                             aiohttp.WSMsgType.CLOSED,
                             aiohttp.WSMsgType.CLOSE,
@@ -163,7 +213,7 @@ class DayBetterWebSocketClient:
             except asyncio.CancelledError:
                 raise
             except aiohttp.WSServerHandshakeError as err:
-                safe_err = redact_token(str(err), token, encoded_token)
+                safe_err = self._redact_error(err, token, encoded_token)
                 if err.status in (401, 403):
                     _LOGGER.warning(
                         "DayBetter WebSocket authentication failed (HTTP %s); triggering reauth",
@@ -175,7 +225,7 @@ class DayBetterWebSocketClient:
                     f"WebSocket handshake failed (HTTP {err.status}): {safe_err}"
                 )
             except Exception as err:
-                safe_err = redact_token(str(err), token, encoded_token)
+                safe_err = self._redact_error(err, token, encoded_token)
                 self._log_disconnect(f"WebSocket error: {safe_err}")
             finally:
                 if heartbeat_task is not None:
@@ -187,15 +237,21 @@ class DayBetterWebSocketClient:
                         RuntimeError,
                     ):
                         await heartbeat_task
+                if (
+                    connected_at is not None
+                    and time.monotonic() - connected_at >= WS_HEALTHY_CONNECTION_SECONDS
+                ):
+                    backoff = float(WS_RECONNECT_MIN_DELAY)
                 self._ws = None
                 self._subscribed_topics.clear()
 
             if self._stop_event.is_set():
                 break
 
+            delay = backoff * random.uniform(0.8, 1.2)
             with suppress(TimeoutError):
-                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
-            backoff = min(backoff * 2, WS_RECONNECT_MAX_DELAY)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            backoff = min(backoff * 2, float(WS_RECONNECT_MAX_DELAY))
 
     def _log_disconnect(self, detail: str) -> None:
         if not self._disconnect_logged:
@@ -213,31 +269,36 @@ class DayBetterWebSocketClient:
                 async with self._ws_send_lock:
                     if ws.closed:
                         break
-                    await ws.send_str("heart")
-            except (aiohttp.ClientError, OSError, RuntimeError) as err:
-                _LOGGER.debug("DayBetter WebSocket heartbeat failed: %s", err)
+                    async with asyncio.timeout(WS_SEND_TIMEOUT):
+                        await ws.send_str("heart")
+            except (TimeoutError, aiohttp.ClientError, OSError, RuntimeError) as err:
+                _LOGGER.debug(
+                    "DayBetter WebSocket heartbeat failed: %s",
+                    self._redact_error(err),
+                )
                 with suppress(Exception):
                     await ws.close()
                 break
 
     async def async_sync_topics(self, active_topics: set[str]) -> None:
         """Subscribe to newly active topics and unsubscribe removed topics."""
-        if not self.is_connected:
-            return
+        async with self._topic_sync_lock:
+            if not self.is_connected:
+                return
 
-        removed = self._subscribed_topics - active_topics
-        for topic in list(removed):
-            try:
-                await self.async_unsubscribe_topic(topic)
-            except HomeAssistantError as err:
-                _LOGGER.warning("Failed to unsubscribe topic %s: %s", topic, err)
+            removed = self._subscribed_topics - active_topics
+            for topic in list(removed):
+                try:
+                    await self.async_unsubscribe_topic(topic)
+                except HomeAssistantError as err:
+                    _LOGGER.warning("Failed to unsubscribe topic %s: %s", topic, err)
 
-        added = active_topics - self._subscribed_topics
-        for topic in sorted(added):
-            try:
-                await self.async_subscribe_topic(topic)
-            except HomeAssistantError as err:
-                _LOGGER.warning("Failed to subscribe to topic %s: %s", topic, err)
+            added = active_topics - self._subscribed_topics
+            for topic in sorted(added):
+                try:
+                    await self.async_subscribe_topic(topic)
+                except HomeAssistantError as err:
+                    _LOGGER.warning("Failed to subscribe to topic %s: %s", topic, err)
 
     async def async_subscribe_topic(self, topic: str) -> None:
         """Subscribe to a device topic and query its initial state."""
@@ -281,10 +342,14 @@ class DayBetterWebSocketClient:
             if ws is None or ws.closed:
                 raise HomeAssistantError("DayBetter WebSocket is not connected")
             try:
-                await ws.send_json(payload)
-            except (aiohttp.ClientError, OSError, RuntimeError) as err:
+                async with asyncio.timeout(WS_SEND_TIMEOUT):
+                    await ws.send_json(payload)
+            except (TimeoutError, aiohttp.ClientError, OSError, RuntimeError) as err:
+                safe_err = self._redact_error(err)
+                with suppress(Exception):
+                    await ws.close()
                 raise HomeAssistantError(
-                    f"Failed to send DayBetter WebSocket frame: {err}"
+                    f"Failed to send DayBetter WebSocket frame: {safe_err}"
                 ) from err
 
     async def async_send_command(self, topic: str, hex_command: str) -> None:

@@ -1,22 +1,13 @@
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import ATTR_ENTITY_ID, EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant
+from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.typing import ConfigType
-import voluptuous as vol
 
 from .api import DayBetterApiClient
-from .const import (
-    ATTR_HEX_DATA,
-    CONF_TOKEN,
-    CONF_USER_GROUP,
-    DOMAIN,
-    SERVICE_SEND_RAW_COMMAND,
-)
+from .const import CONF_TOKEN, CONF_USER_GROUP, DOMAIN
 from .coordinator import DayBetterDataUpdateCoordinator
 
 type DayBetterConfigEntry = ConfigEntry[DayBetterDataUpdateCoordinator]
@@ -25,23 +16,9 @@ PLATFORMS: list[Platform] = [Platform.LIGHT, Platform.SELECT, Platform.NUMBER]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-SERVICE_SEND_RAW_COMMAND_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
-        vol.Required(ATTR_HEX_DATA): cv.string,
-    }
-)
-
-
-async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register DayBetter P0C6 domain services."""
-    _async_register_services(hass)
-    return True
-
 
 async def async_setup_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) -> bool:
     """Set up DayBetter P0C6 from a config entry."""
-    _async_register_services(hass)
     session = async_get_clientsession(hass)
     api = DayBetterApiClient(session, token=entry.data[CONF_TOKEN])
     coordinator = DayBetterDataUpdateCoordinator(
@@ -60,7 +37,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) ->
     async def _async_stop_ws(_event: Event) -> None:
         await coordinator.async_stop_websocket()
 
-    entry.async_on_unload(coordinator.async_stop_websocket)
     entry.async_on_unload(
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_ws)
     )
@@ -76,45 +52,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: DayBetterConfigEntry) -
     return unload_ok
 
 
-def _async_register_services(hass: HomeAssistant) -> None:
-    if hass.services.has_service(DOMAIN, SERVICE_SEND_RAW_COMMAND):
-        return
-
-    async def _async_handle_send_raw_command(call: ServiceCall) -> None:
-        entity_ids: list[str] = call.data[ATTR_ENTITY_ID]
-        hex_data: str = call.data[ATTR_HEX_DATA]
-        registry = er.async_get(hass)
-
-        for entity_id in entity_ids:
-            entity_entry = registry.async_get(entity_id)
-            if (
-                entity_entry is None
-                or entity_entry.platform != DOMAIN
-                or entity_entry.domain != Platform.LIGHT
-                or entity_entry.config_entry_id is None
-            ):
-                raise HomeAssistantError(
-                    f"Entity {entity_id} is not a {DOMAIN} light entity"
-                )
-            config_entry = hass.config_entries.async_get_entry(
-                entity_entry.config_entry_id
-            )
-            if (
-                config_entry is None
-                or config_entry.state is not ConfigEntryState.LOADED
-            ):
-                raise HomeAssistantError(f"Config entry for {entity_id} is not loaded")
-            prefix = f"{DOMAIN}_"
-            suffix = entity_entry.unique_id.removeprefix(prefix)
-            if not entity_entry.unique_id.startswith(prefix) or not suffix.isdigit():
-                raise HomeAssistantError(f"Cannot determine device ID for {entity_id}")
-            device_id = int(suffix)
-            coordinator: DayBetterDataUpdateCoordinator = config_entry.runtime_data
-            await coordinator.async_send_raw_command(device_id, hex_data)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SEND_RAW_COMMAND,
-        _async_handle_send_raw_command,
-        schema=SERVICE_SEND_RAW_COMMAND_SCHEMA,
+async def async_remove_config_entry_device(
+    hass: HomeAssistant,
+    config_entry: DayBetterConfigEntry,
+    device_entry: dr.DeviceEntry,
+) -> bool:
+    """Allow removing a stale device from the registry when it is no longer present."""
+    coordinator = config_entry.runtime_data
+    active_ids = {str(device_id) for device_id in (coordinator.data or {})}
+    return not any(
+        domain == DOMAIN and identifier in active_ids
+        for domain, identifier in device_entry.identifiers
     )

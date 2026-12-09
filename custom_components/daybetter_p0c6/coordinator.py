@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import json
 import logging
+import time
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -22,6 +24,7 @@ from .const import (
     CMD_POWER_OFF,
     CMD_POWER_ON,
     DOMAIN,
+    EMPTY_CATALOG_RETRY_SECONDS,
     MAX_RAW_HEX_BYTES,
     SCAN_INTERVAL,
 )
@@ -61,7 +64,9 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
         self.api = api
         self.user_group = user_group
         self.effects_by_pid: dict[str, EffectCatalog] = {}
+        self._catalog_retry_after: dict[str, float] = {}
         self._topic_to_device_id: dict[str, int] = {}
+        self._topic_sync_task: asyncio.Task[None] | None = None
         self.ws_client = DayBetterWebSocketClient(
             hass=hass,
             session=session,
@@ -83,11 +88,13 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
                 f"Error communicating with DayBetter API: {err}"
             ) from err
 
+        now = time.monotonic()
         missing_pids = sorted(
             {
                 device.mold_pid
                 for device in devices
                 if device.mold_pid not in self.effects_by_pid
+                and now >= self._catalog_retry_after.get(device.mold_pid, 0.0)
             }
         )
         if missing_pids:
@@ -99,23 +106,32 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
                 raise ConfigEntryAuthFailed(
                     f"DayBetter authentication failed loading effects: {err}"
                 ) from err
+            retry_deadline = time.monotonic() + EMPTY_CATALOG_RETRY_SECONDS
             for pid, catalog in zip(missing_pids, catalogs, strict=True):
                 if catalog.flat:
                     self.effects_by_pid[pid] = catalog
+                    self._catalog_retry_after.pop(pid, None)
+                else:
+                    self._catalog_retry_after[pid] = retry_deadline
 
-        # Snapshot previous state AFTER all awaits so concurrent WS updates are preserved.
+        # Merge synchronously after all awaits so concurrent WS updates and in-flight
+        # commands are never overwritten or redirected to detached device instances.
         previous = self.data or {}
         result: dict[int, DayBetterDevice] = {}
         topic_to_device_id: dict[str, int] = {}
 
-        for device in devices:
-            if old := previous.get(device.device_id):
-                device.rgb_color = old.rgb_color
-                device.brightness = old.brightness
-                device.effect = old.effect
-                device.effect_category = old.effect_category
-                device.effect_speed = old.effect_speed
-                device.last_ack = old.last_ack
+        for fetched in devices:
+            if old := previous.get(fetched.device_id):
+                old.topic = fetched.topic
+                old.name = fetched.name
+                old.online = fetched.online
+                old.is_on = fetched.is_on
+                old.mac = fetched.mac
+                old.wlan_mac = fetched.wlan_mac
+                old.mold_pid = fetched.mold_pid
+                device = old
+            else:
+                device = fetched
 
             catalog = self.get_effect_catalog(device.mold_pid)
             if device.effect_category is None and catalog.categories:
@@ -127,7 +143,12 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
 
         self._topic_to_device_id = topic_to_device_id
         if self.ws_client.is_connected:
-            await self.ws_client.async_sync_topics(set(topic_to_device_id))
+            # Schedule topic sync on the next event-loop tick so self.data already
+            # contains newly discovered devices before CMD_QUERY_STATE replies arrive.
+            self._topic_sync_task = self.hass.async_create_task(
+                self.ws_client.async_sync_topics(set(topic_to_device_id)),
+                name=f"{DOMAIN}_ws_sync_topics",
+            )
 
         return result
 
@@ -144,7 +165,13 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
         self.ws_client.start()
 
     async def async_stop_websocket(self) -> None:
-        """Unsubscribe active topics and stop the WebSocket task."""
+        """Cancel pending topic syncs, unsubscribe active topics, and stop the WebSocket task."""
+        sync_task = self._topic_sync_task
+        self._topic_sync_task = None
+        if sync_task is not None and not sync_task.done():
+            sync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await sync_task
         await self.ws_client.async_stop()
 
     async def async_send_ws_command(self, topic: str, hex_command: str) -> None:
@@ -211,7 +238,7 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
                 if status.effect_speed is not None:
                     device.effect_speed = status.effect_speed
                 device.rgb_color = status.rgb_color
-            self.async_update_listeners()
+                self.async_update_listeners()
 
     async def async_set_power(self, device_id: int, is_on: bool) -> None:
         """Set device power state via WebSocket, falling back to REST on failure."""
@@ -241,8 +268,9 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
             except DayBetterError as err:
                 raise HomeAssistantError(f"Failed to set power state: {err}") from err
 
-        device.is_on = is_on
-        self.async_update_listeners()
+        if current := (self.data or {}).get(device_id):
+            current.is_on = is_on
+            self.async_update_listeners()
 
     async def async_set_rgb(
         self,
@@ -260,11 +288,12 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
         scaled = scale_rgb(rgb_color, effective_brightness)
         hex_cmd = build_rgb_command(*scaled)
         await self.async_send_ws_command(device.topic, hex_cmd)
-        device.is_on = True
-        device.rgb_color = rgb_color
-        device.brightness = effective_brightness
-        device.effect = None
-        self.async_update_listeners()
+        if current := (self.data or {}).get(device_id):
+            current.is_on = True
+            current.rgb_color = rgb_color
+            current.brightness = effective_brightness
+            current.effect = None
+            self.async_update_listeners()
 
     async def async_set_effect(self, device_id: int, effect: str) -> None:
         """Activate a scene or rhythm effect preset over WebSocket."""
@@ -274,9 +303,11 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
         resolved_name = effect
         resolved_category: str | None = None
 
-        if raw_cmd is not None and ": " in effect:
-            resolved_category = effect.split(": ", 1)[0]
-        elif raw_cmd is None:
+        if raw_cmd is not None:
+            meta = catalog.flat_meta.get(effect)
+            if meta is not None:
+                resolved_category = meta[0]
+        else:
             for category, items in catalog.by_category.items():
                 if effect in items:
                     raw_cmd = items[effect]
@@ -295,11 +326,12 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
                 f"Effect '{effect}' does not have a valid hex command"
             ) from err
         await self.async_send_ws_command(device.topic, hex_cmd)
-        device.is_on = True
-        device.effect = resolved_name
-        if resolved_category is not None:
-            device.effect_category = resolved_category
-        self.async_update_listeners()
+        if current := (self.data or {}).get(device_id):
+            current.is_on = True
+            current.effect = resolved_name
+            if resolved_category is not None:
+                current.effect_category = resolved_category
+            self.async_update_listeners()
 
     async def async_set_effect_category(self, device_id: int, category: str) -> None:
         """Select the active effect category for filtering the effect select entity."""
@@ -335,8 +367,9 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
                 hex_cmd = ensure_crc16(raw_cmd, speed=clamped)
                 await self.async_send_ws_command(device.topic, hex_cmd)
 
-        device.effect_speed = clamped
-        self.async_update_listeners()
+        if current := (self.data or {}).get(device_id):
+            current.effect_speed = clamped
+            self.async_update_listeners()
 
     async def async_send_raw_command(self, device_id: int, hex_data: str) -> None:
         """Validate and send an arbitrary raw hex command over WebSocket."""
