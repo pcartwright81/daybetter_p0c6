@@ -91,8 +91,8 @@ class DayBetterLightEntity(DayBetterEntity, LightEntity):
         device = self._device
         if device is None:
             return None
-        effects = self.coordinator.get_effects_for_pid(device.mold_pid)
-        return list(effects) if effects else None
+        names = self.coordinator.get_effect_catalog(device.mold_pid).flat_names
+        return names if names else None
 
     @property
     def supported_features(self) -> LightEntityFeature:

@@ -314,3 +314,131 @@ async def test_diagnostics_redacts_sensitive_fields() -> None:
     assert diag["devices"]["100001"]["topic"] == "**REDACTED**"
     assert diag["devices"]["100001"]["last_ack"] == "A1040401A119"
     assert diag["cached_effect_pids"] == {"P0C6": 2}
+    assert diag["last_update_success"] is True
+
+
+async def test_unloaded_entry_diagnostics_and_device_removal_safe() -> None:
+    from homeassistant.config_entries import ConfigEntryState
+
+    hass = HomeAssistant()
+    unloaded = ConfigEntry(
+        data={CONF_TOKEN: "secret_tok", CONF_USER_GROUP: 1000001},
+        state=ConfigEntryState.SETUP_ERROR,
+    )
+    diag = await async_get_config_entry_diagnostics(hass, unloaded)
+    assert diag["entry"][CONF_TOKEN] == "**REDACTED**"
+    assert diag["state"] == "setup_error"
+
+    dev = dr.DeviceEntry(identifiers={(DOMAIN, "100001")})
+    assert await async_remove_config_entry_device(hass, unloaded, dev) is True
+
+
+async def test_entity_removal_allows_rediscovery_device_info_refreshes_and_empty_select_unavailable() -> (
+    None
+):
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeRegEntry:
+        disabled: bool
+
+    hass = HomeAssistant()
+    coordinator = _make_coordinator_with_data({100001: _make_device(100001)})
+    coordinator.hass = hass
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+
+    # Register existing DeviceEntry and verify coordinator syncs rename to Device Registry
+    device_registry = dr.async_get(hass)
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_100001",
+            identifiers={(DOMAIN, "100001")},
+            name="Lamp 100001",
+            model="P0C6",
+        )
+    )
+    coordinator.data[100001].name = "Renamed Lamp"
+    coordinator._async_sync_device_registry(coordinator.data[100001])
+    updated_dev = device_registry.async_get_device(identifiers={(DOMAIN, "100001")})
+    assert updated_dev is not None
+    assert updated_dev.name == "Renamed Lamp"
+
+    # Disabling a light entity must NOT discard device_id from known_ids
+    added_lights: list[DayBetterLightEntity] = []
+    await async_setup_light(hass, entry, lambda ents: added_lights.extend(ents))
+    assert len(added_lights) == 1
+    added_lights[0].registry_entry = _FakeRegEntry(disabled=True)
+    await added_lights[0].async_will_remove_from_hass()
+    coordinator.async_update_listeners()
+    assert len(added_lights) == 1
+
+    # On multi-entity select platform, removing ONLY one select must NOT re-add both selects;
+    # removing BOTH (non-disabled) discards device_id so re-discovery works cleanly.
+    added_selects: list[Any] = []
+    await async_setup_select(hass, entry, lambda ents: added_selects.extend(ents))
+    assert len(added_selects) == 2
+    await added_selects[0].async_will_remove_from_hass()
+    coordinator.async_update_listeners()
+    assert len(added_selects) == 2
+    await added_selects[1].async_will_remove_from_hass()
+    coordinator.async_update_listeners()
+    assert len(added_selects) == 4
+
+    # Select entities report unavailable when catalog has no effects
+    coordinator.effects_by_pid.clear()
+    cat_select = DayBetterEffectCategorySelect(coordinator, 100001)
+    eff_select = DayBetterEffectSelect(coordinator, 100001)
+    assert cat_select.available is False
+    assert eff_select.available is False
+
+
+async def test_device_registry_collision_and_partial_disable_order_safe() -> None:
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeRegEntry:
+        disabled: bool
+
+    hass = HomeAssistant()
+    coordinator = _make_coordinator_with_data({100001: _make_device(100001)})
+    coordinator.hass = hass
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+
+    # Existing device has an external connection, while another device owns the colliding MAC
+    device_registry = dr.async_get(hass)
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_100001",
+            identifiers={(DOMAIN, "100001")},
+            name="Old Name",
+            model="P0C6",
+            connections={("other", "ext-1")},
+        )
+    )
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_other",
+            identifiers={("router", "r1")},
+            connections={(dr.CONNECTION_NETWORK_MAC, "AA:BB:CC:DD:EE:02")},
+        )
+    )
+
+    # Collision must NOT crash sync, must still update name, and must preserve existing connections
+    coordinator.data[100001].name = "Updated Despite Collision"
+    coordinator._async_sync_device_registry(coordinator.data[100001])
+    dev = device_registry.async_get_device(identifiers={(DOMAIN, "100001")})
+    assert dev is not None
+    assert dev.name == "Updated Despite Collision"
+    assert ("other", "ext-1") in dev.connections
+
+    # Disable select #1, then remove select #2 (non-disabled): must NOT re-add both selects
+    added_selects: list[Any] = []
+    await async_setup_select(hass, entry, lambda ents: added_selects.extend(ents))
+    assert len(added_selects) == 2
+    added_selects[0].registry_entry = _FakeRegEntry(disabled=True)
+    await added_selects[0].async_will_remove_from_hass()
+    await added_selects[1].async_will_remove_from_hass()
+    coordinator.async_update_listeners()
+    assert len(added_selects) == 2

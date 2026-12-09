@@ -29,6 +29,10 @@ async def async_setup_entry(
 class _DayBetterEffectSelectBase(DayBetterEntity, SelectEntity):
     """Shared category resolution helpers for DayBetter effect select entities."""
 
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self.options)
+
     def _active_category(self) -> str | None:
         device = self._device
         if device is None:

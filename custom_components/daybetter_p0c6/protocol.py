@@ -118,16 +118,19 @@ def scale_rgb(
 
 
 def decode_status_dump(hex_frame: str) -> DeviceStatus | None:
-    """Decode an A110 status dump frame, validating minimum length and CRC-16."""
-    cleaned = hex_frame.strip().replace(" ", "").upper()
-    if not cleaned.startswith("A110"):
-        return None
+    """Decode an A110 status dump frame, validating header, length, and CRC-16."""
     try:
-        raw = _parse_hex_bytes(cleaned, label="Status dump")
+        raw = _parse_hex_bytes(hex_frame, label="Status dump")
     except ValueError:
         return None
     # Minimum 14 payload bytes (indices 0..13 including RGB at 11..13) + 2 CRC bytes.
-    if len(raw) < 16 or not verify_crc16(raw):
+    if (
+        len(raw) < 16
+        or raw[:2] != b"\xa1\x10"
+        or raw[2] < 14
+        or len(raw) != raw[2] + 2
+        or not verify_crc16(raw)
+    ):
         return None
     bri_pct = max(0, min(100, raw[6]))
     effect_speed = raw[7] if 1 <= raw[7] <= 100 else None

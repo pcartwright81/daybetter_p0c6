@@ -197,3 +197,38 @@ async def test_strict_token_email_validation_and_token_api_error(
     )
     res_api = await flow.async_step_token({CONF_TOKEN: "tok_valid"})
     assert res_api["errors"] == {"base": "cannot_connect"}
+
+
+async def test_reauth_preserves_existing_email_when_user_email_blank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_entry = ConfigEntry(
+        data={
+            CONF_TOKEN: "old_tok",
+            CONF_USER_GROUP: 42,
+            CONF_EMAIL: "alice@example.com",
+        },
+        unique_id="42",
+    )
+
+    async def _blank_email_user(self: Any) -> DayBetterUser:
+        return DayBetterUser(token="new_tok", user_group=42, user_name="", email="")
+
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.config_flow.DayBetterApiClient.async_get_app_user",
+        _blank_email_user,
+    )
+    flow = _make_flow()
+    flow._stub_reauth_entry = existing_entry
+    await flow.async_step_reauth(existing_entry.data)
+    res = await flow.async_step_token({CONF_TOKEN: "new_tok"})
+    assert res["reason"] == "reauth_successful"
+    assert existing_entry.data[CONF_EMAIL] == "alice@example.com"
+
+
+async def test_verify_otp_rejects_oversized_and_non_printable_codes() -> None:
+    flow = _make_flow()
+    flow._email = "alice@example.com"
+    for bad_otp in ("1" * 17, "12\x0034", "123\u2603"):
+        res = await flow.async_step_verify_otp({CONF_OTP_CODE: bad_otp})
+        assert res["errors"] == {"base": "invalid_auth"}

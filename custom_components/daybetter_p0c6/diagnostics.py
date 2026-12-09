@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 
 from . import DayBetterConfigEntry
@@ -15,6 +16,13 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: DayBetterConfigEntry
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a DayBetter P0C6 config entry."""
+    redacted_entry = async_redact_data(dict(entry.data), TO_REDACT)
+    if entry.state is not ConfigEntryState.LOADED:
+        return {
+            "entry": redacted_entry,
+            "state": str(entry.state),
+        }
+
     coordinator = entry.runtime_data
     devices_summary = {
         str(device_id): {
@@ -35,7 +43,9 @@ async def async_get_config_entry_diagnostics(
         for device_id, device in (coordinator.data or {}).items()
     }
     return {
-        "entry": async_redact_data(dict(entry.data), TO_REDACT),
+        "entry": redacted_entry,
+        "state": str(entry.state),
+        "last_update_success": getattr(coordinator, "last_update_success", True),
         "websocket": {
             "connected": coordinator.ws_client.is_connected,
             "subscribed_topics_count": len(coordinator.ws_client.subscribed_topics),

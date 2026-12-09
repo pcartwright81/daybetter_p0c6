@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -21,11 +20,13 @@ if TYPE_CHECKING:
 def async_setup_device_entities(
     entry: DayBetterConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    factory: Callable[[DayBetterDataUpdateCoordinator, int], Iterable[Entity]],
+    factory: Callable[[DayBetterDataUpdateCoordinator, int], Iterable[DayBetterEntity]],
 ) -> None:
     """Register entities for current and dynamically discovered DayBetter devices."""
     coordinator = entry.runtime_data
     known_ids: set[int] = set()
+    active_counts: dict[int, int] = {}
+    disabled_ids: set[int] = set()
 
     @callback
     def _async_add_new_entities() -> None:
@@ -33,11 +34,31 @@ def async_setup_device_entities(
         if not new_ids:
             return
         known_ids.update(new_ids)
-        async_add_entities(
-            entity
-            for device_id in new_ids
-            for entity in factory(coordinator, device_id)
-        )
+        entities: list[DayBetterEntity] = []
+        for device_id in new_ids:
+            disabled_ids.discard(device_id)
+            device_entities = list(factory(coordinator, device_id))
+            active_counts[device_id] = len(device_entities)
+
+            def _make_on_remove(did: int) -> Callable[[bool], None]:
+                def _on_remove(is_disabled: bool) -> None:
+                    if is_disabled:
+                        disabled_ids.add(did)
+                    remaining = active_counts.get(did, 1) - 1
+                    if remaining <= 0:
+                        active_counts.pop(did, None)
+                        if did not in disabled_ids:
+                            known_ids.discard(did)
+                    else:
+                        active_counts[did] = remaining
+
+                return _on_remove
+
+            on_remove = _make_on_remove(device_id)
+            for entity in device_entities:
+                entity.set_on_remove(on_remove)
+                entities.append(entity)
+        async_add_entities(entities)
 
     _async_add_new_entities()
     entry.async_on_unload(coordinator.async_add_listener(_async_add_new_entities))
@@ -55,9 +76,23 @@ class DayBetterEntity(CoordinatorEntity[DayBetterDataUpdateCoordinator]):
     ) -> None:
         super().__init__(coordinator)
         self._device_id = device_id
+        self._on_remove: Callable[[bool], None] | None = None
         self._attr_device_info = self._build_device_info(
             (coordinator.data or {}).get(device_id)
         )
+
+    def set_on_remove(self, callback_fn: Callable[[bool], None]) -> None:
+        """Register a callback invoked when this entity is removed from Home Assistant."""
+        self._on_remove = callback_fn
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Notify dynamic discovery when this entity is removed from Home Assistant."""
+        if self._on_remove is not None:
+            registry_entry = getattr(self, "registry_entry", None)
+            is_disabled = bool(registry_entry is not None and registry_entry.disabled)
+            self._on_remove(is_disabled)
+            self._on_remove = None
+        await super().async_will_remove_from_hass()
 
     def _build_device_info(self, device: DayBetterDevice | None) -> DeviceInfo:
         connections: set[tuple[str, str]] = set()

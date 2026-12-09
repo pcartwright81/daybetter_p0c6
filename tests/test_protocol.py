@@ -148,3 +148,10 @@ def test_ensure_crc16_rejects_control_whitespace_and_mismatched_a0_lengths() -> 
     # expected_len=4, but 7 bytes supplied
     with pytest.raises(ValueError, match="does not match header length"):
         ensure_crc16("A0090422001122")
+
+
+def test_decode_status_dump_rejects_mismatched_length_header() -> None:
+    # 14-byte payload but header raw[2] claims 0x10 (16 bytes) instead of 0x0E (14)
+    bad_header_payload = bytes.fromhex("A1101001C8006432320000FF0FE7")
+    bad_frame = append_crc16(bad_header_payload).hex().upper()
+    assert decode_status_dump(bad_frame) is None

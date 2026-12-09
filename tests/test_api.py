@@ -426,3 +426,158 @@ async def test_effect_catalog_propagates_cancelled_error_before_auth_error(
 
     with pytest.raises(asyncio.CancelledError):
         await client.async_get_effect_catalog("P0C6")
+
+
+async def test_missing_token_fails_fast_bool_device_id_skipped_and_pagination() -> None:
+    empty_session = _FakeSession({})
+    no_tok_client = DayBetterApiClient(empty_session, token=None)  # type: ignore[arg-type]
+    with pytest.raises(DayBetterAuthError, match="No token configured"):
+        await no_tok_client.async_get_devices(1000001)
+    assert empty_session.calls == []
+
+    session = _FakeSession(
+        {
+            ENDPOINT_GET_DEVICE: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "success",
+                    "data": [
+                        {"deviceId": True, "deviceName": "BAD"},
+                        {"deviceId": 7, "deviceName": "GOOD"},
+                    ],
+                }
+            ),
+            ENDPOINT_GET_MODEL_EDITION: [
+                _FakeResponse(
+                    {
+                        "code": 1,
+                        "message": "success",
+                        "data": {
+                            "total": 2,
+                            "list": [{"modelName": "SceneA", "modelOrder": "A0090422"}],
+                        },
+                    }
+                ),
+                _FakeResponse(
+                    {
+                        "code": 1,
+                        "message": "success",
+                        "data": {
+                            "total": 2,
+                            "list": [{"modelName": "SceneB", "modelOrder": "A0090423"}],
+                        },
+                    }
+                ),
+            ],
+        }
+    )
+    client = DayBetterApiClient(session, token="tok_live")  # type: ignore[arg-type]
+    devices = await client.async_get_devices(1000001)
+    assert [d.device_id for d in devices] == [7]
+
+    scenes = await client.async_get_edition_scenes(6, "P0C6")
+    assert scenes == {"SceneA": "A0090422", "SceneB": "A0090423"}
+
+
+async def test_catalog_immutable_copies_pagination_short_circuit_and_login_guards() -> (
+    None
+):
+    from custom_components.daybetter_p0c6.api import (
+        EMPTY_EFFECT_CATALOG,
+        EffectCatalog,
+    )
+
+    # Mutating returned lists must NOT corrupt EffectCatalog or EMPTY_EFFECT_CATALOG
+    cat = EffectCatalog.from_categories({"Classic": {"Flow": "A009082A070200"}})
+    cat.categories.append("Hacked")
+    cat.flat_names.append("Hacked: X")
+    cat.effects_in_category("Classic").append("Evil")
+    EMPTY_EFFECT_CATALOG.categories.append("Polluted")
+    assert cat.categories == ["Classic"]
+    assert cat.flat_names == ["Classic: Flow"]
+    assert cat.effects_in_category("Classic") == ["Flow"]
+    assert EMPTY_EFFECT_CATALOG.categories == []
+
+    # Server repeating identical page breaks immediately instead of looping 10 times
+    repeat_session = _FakeSession(
+        {
+            ENDPOINT_GET_MODEL_EDITION: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "success",
+                    "data": {
+                        "total": 999,
+                        "list": [{"modelName": "Same", "modelOrder": "A0090422"}],
+                    },
+                }
+            )
+        }
+    )
+    client = DayBetterApiClient(repeat_session, token="tok_live")  # type: ignore[arg-type]
+    assert await client.async_get_edition_scenes(6, "P0C6") == {"Same": "A0090422"}
+    assert len(repeat_session.calls) == 2
+
+    # Login rejects bool userGroup and invalid tokens
+    bad_login_session = _FakeSession(
+        {
+            ENDPOINT_LOGIN_EMAIL: [
+                _FakeResponse(
+                    {
+                        "code": 1,
+                        "message": "ok",
+                        "data": {"userToken": "good_tok", "userGroup": True},
+                    }
+                ),
+                _FakeResponse(
+                    {
+                        "code": 1,
+                        "message": "ok",
+                        "data": {"userToken": "bad\ntoken", "userGroup": 42},
+                    }
+                ),
+            ]
+        }
+    )
+    login_client = DayBetterApiClient(bad_login_session)  # type: ignore[arg-type]
+    with pytest.raises(DayBetterAuthError, match="invalid userGroup"):
+        await login_client.async_login_email("a@b.com", "123456")
+    with pytest.raises(DayBetterAuthError, match="invalid token"):
+        await login_client.async_login_email("a@b.com", "123456")
+
+
+async def test_effect_catalog_skips_bool_class_id_and_whitespace_category_name() -> (
+    None
+):
+    session = _FakeSession(
+        {
+            ENDPOINT_GET_MODEL_CLASS: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "ok",
+                    "data": [
+                        {"modelClassId": True, "modelClassName": "BadBool"},
+                        {"modelClassId": 6, "modelClassName": "   "},
+                    ],
+                }
+            ),
+            ENDPOINT_GET_MODEL_CLASSICS: _FakeResponse(
+                {"code": 1, "message": "ok", "data": {"list": []}}
+            ),
+            ENDPOINT_GET_RHYTHM_MODEL: _FakeResponse(
+                {"code": 1, "message": "ok", "data": {"deviceList": []}}
+            ),
+            ENDPOINT_GET_MODEL_EDITION: _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "ok",
+                    "data": {
+                        "list": [{"modelName": "Sunset", "modelOrder": "A009042270FF"}]
+                    },
+                }
+            ),
+        }
+    )
+    client = DayBetterApiClient(session, token="tok_live")  # type: ignore[arg-type]
+    catalog = await client.async_get_effect_catalog("P0C6")
+    assert catalog.categories == ["Festival"]
+    assert catalog.flat == {"Festival: Sunset": "A009042270FF"}

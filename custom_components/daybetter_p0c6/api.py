@@ -31,6 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
 _EDITION_CONCURRENCY = 5
+_MAX_SCENE_PAGES = 10
+_HEX_CHARS = frozenset("0123456789ABCDEF")
 _AUTH_ERROR_CODES = frozenset({401, 403, 1001, 1002, 1003, 1004, 10001, 10002})
 _AUTH_MSG_RE = re.compile(
     r"\b("
@@ -54,6 +56,11 @@ _MODEL_CLASS_NAMES: dict[int, str] = {
 }
 
 
+def is_valid_token(token: str | None) -> bool:
+    """Return True if token is non-empty printable ASCII without whitespace or CTLs."""
+    return bool(token) and all(0x21 <= ord(ch) <= 0x7E for ch in token)
+
+
 @dataclass(slots=True)
 class EffectCatalog:
     """Categorized and sorted effect presets for a device PID."""
@@ -61,6 +68,16 @@ class EffectCatalog:
     by_category: dict[str, dict[str, str]]
     flat: dict[str, str]
     flat_meta: dict[str, tuple[str, str]] = field(default_factory=dict)
+    _categories_cache: tuple[str, ...] = field(init=False, repr=False)
+    _flat_names_cache: tuple[str, ...] = field(init=False, repr=False)
+    _category_effects_cache: dict[str, tuple[str, ...]] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._categories_cache = tuple(self.by_category)
+        self._flat_names_cache = tuple(self.flat)
+        self._category_effects_cache = {
+            category: tuple(items) for category, items in self.by_category.items()
+        }
 
     @classmethod
     def from_categories(cls, raw: dict[str, dict[str, str]]) -> EffectCatalog:
@@ -83,11 +100,16 @@ class EffectCatalog:
     @property
     def categories(self) -> list[str]:
         """Return sorted category names."""
-        return list(self.by_category)
+        return list(self._categories_cache)
+
+    @property
+    def flat_names(self) -> list[str]:
+        """Return sorted flat 'Category: Name' effect keys."""
+        return list(self._flat_names_cache)
 
     def effects_in_category(self, category: str) -> list[str]:
         """Return sorted scene names for a category."""
-        return list(self.by_category.get(category, ()))
+        return list(self._category_effects_cache.get(category, ()))
 
 
 EMPTY_EFFECT_CATALOG = EffectCatalog({}, {}, {})
@@ -137,7 +159,10 @@ class DayBetterDevice:
     @classmethod
     def from_api(cls, payload: dict[str, Any]) -> DayBetterDevice:
         """Create a device model from a getDevice list item."""
-        device_id = int(payload["deviceId"])
+        raw_id = payload["deviceId"]
+        if isinstance(raw_id, bool):
+            raise TypeError("deviceId cannot be a boolean")
+        device_id = int(raw_id)
         topic = str(payload.get("deviceName") or "")
         name = str(payload.get("deviceGroupName") or topic or f"DayBetter {device_id}")
         return cls(
@@ -153,7 +178,7 @@ class DayBetterDevice:
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return default
     try:
         return int(value)
@@ -211,8 +236,10 @@ class DayBetterApiClient:
             "systemModel": SYSTEM_MODEL,
             "User-Agent": USER_AGENT,
         }
-        if include_auth and self._token:
-            if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in self._token):
+        if include_auth:
+            if not self._token:
+                raise DayBetterAuthError("No token configured")
+            if not is_valid_token(self._token):
                 raise DayBetterAuthError(
                     "Invalid request header: token contains disallowed characters"
                 )
@@ -302,12 +329,17 @@ class DayBetterApiClient:
         ):
             raise DayBetterAuthError("Login response missing required account fields")
 
+        raw_group = data["userGroup"]
+        if isinstance(raw_group, bool):
+            raise DayBetterAuthError("Login response has invalid userGroup")
         try:
-            user_group = int(data["userGroup"])
+            user_group = int(raw_group)
         except (TypeError, ValueError) as err:
             raise DayBetterAuthError("Login response has invalid userGroup") from err
 
-        token = str(data["userToken"])
+        token = str(data["userToken"]).strip()
+        if not is_valid_token(token):
+            raise DayBetterAuthError("Login response returned an invalid token")
         self._token = token
         user_name = str(data.get("userName") or email)
         user_email = str(data.get("userMailbox") or email)
@@ -320,8 +352,6 @@ class DayBetterApiClient:
 
     async def async_get_app_user(self) -> DayBetterUser:
         """Validate the current token and return account metadata."""
-        if not self._token:
-            raise DayBetterAuthError("No token configured")
         data = await self._post(
             ENDPOINT_GET_APP_USER,
             form_empty=True,
@@ -329,14 +359,17 @@ class DayBetterApiClient:
         )
         if not isinstance(data, dict) or data.get("userGroup") is None:
             raise DayBetterAuthError("Token validation response missing userGroup")
+        raw_group = data["userGroup"]
+        if isinstance(raw_group, bool):
+            raise DayBetterAuthError("Token validation response has invalid userGroup")
         try:
-            user_group = int(data["userGroup"])
+            user_group = int(raw_group)
         except (TypeError, ValueError) as err:
             raise DayBetterAuthError(
                 "Token validation response has invalid userGroup"
             ) from err
         return DayBetterUser(
-            token=self._token,
+            token=self._token or "",
             user_group=user_group,
             user_name=str(data.get("userName") or ""),
             email=str(data.get("userMailbox") or data.get("userName") or ""),
@@ -390,52 +423,78 @@ class DayBetterApiClient:
         self, device_pid: str = DEFAULT_PID
     ) -> dict[str, str]:
         """Fetch classic scene presets mapped as {name: HEX_COMMAND}."""
-        data = await self._post(
-            ENDPOINT_GET_MODEL_CLASSICS,
-            json_body={
-                "devicePid": device_pid,
-                "limit": 1000,
-                "page": 1,
-                "deviceVersion": DEVICE_VERSION,
-                "versionNumber": APP_VERSION,
-                "appLanguage": LANGUAGE_TYPE,
-            },
-        )
         effects: dict[str, str] = {}
-        if not isinstance(data, dict):
-            return effects
-        for group in data.get("list") or []:
-            if not isinstance(group, dict):
-                continue
-            for item in group.get("modelClassicsAppQoList") or []:
-                if not isinstance(item, dict):
+        seen_groups = 0
+        for page in range(1, _MAX_SCENE_PAGES + 1):
+            data = await self._post(
+                ENDPOINT_GET_MODEL_CLASSICS,
+                json_body={
+                    "devicePid": device_pid,
+                    "limit": 1000,
+                    "page": page,
+                    "deviceVersion": DEVICE_VERSION,
+                    "versionNumber": APP_VERSION,
+                    "appLanguage": LANGUAGE_TYPE,
+                },
+            )
+            if not isinstance(data, dict):
+                break
+            groups = data.get("list") or []
+            if not groups:
+                break
+            prev_count = len(effects)
+            for group in groups:
+                if not isinstance(group, dict):
                     continue
-                _add_effect(effects, item.get("modelName"), item.get("modelOrder"))
+                for item in group.get("modelClassicsAppQoList") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    _add_effect(effects, item.get("modelName"), item.get("modelOrder"))
+            if len(effects) == prev_count:
+                break
+            seen_groups += len(groups)
+            pages = _safe_int(data.get("pages"), default=0)
+            total = _safe_int(data.get("total"), default=0)
+            if (pages and page >= pages) or not total or seen_groups >= total:
+                break
         return effects
 
     async def async_get_edition_scenes(
         self, model_class_id: int, device_pid: str = DEFAULT_PID
     ) -> dict[str, str]:
         """Fetch edition scenes for a specific model class ID."""
-        data = await self._post(
-            ENDPOINT_GET_MODEL_EDITION,
-            json_body={
-                "devicePid": device_pid,
-                "limit": 1000,
-                "page": 1,
-                "deviceVersion": DEVICE_VERSION,
-                "versionNumber": APP_VERSION,
-                "appLanguage": LANGUAGE_TYPE,
-                "modelClassId": model_class_id,
-            },
-        )
         effects: dict[str, str] = {}
-        if not isinstance(data, dict):
-            return effects
-        for item in data.get("list") or []:
-            if not isinstance(item, dict):
-                continue
-            _add_effect(effects, item.get("modelName"), item.get("modelOrder"))
+        seen_items = 0
+        for page in range(1, _MAX_SCENE_PAGES + 1):
+            data = await self._post(
+                ENDPOINT_GET_MODEL_EDITION,
+                json_body={
+                    "devicePid": device_pid,
+                    "limit": 1000,
+                    "page": page,
+                    "deviceVersion": DEVICE_VERSION,
+                    "versionNumber": APP_VERSION,
+                    "appLanguage": LANGUAGE_TYPE,
+                    "modelClassId": model_class_id,
+                },
+            )
+            if not isinstance(data, dict):
+                break
+            items = data.get("list") or []
+            if not items:
+                break
+            prev_count = len(effects)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                _add_effect(effects, item.get("modelName"), item.get("modelOrder"))
+            if len(effects) == prev_count:
+                break
+            seen_items += len(items)
+            pages = _safe_int(data.get("pages"), default=0)
+            total = _safe_int(data.get("total"), default=0)
+            if (pages and page >= pages) or not total or seen_items >= total:
+                break
         return effects
 
     async def async_get_rhythm_effects(
@@ -498,7 +557,7 @@ class DayBetterApiClient:
             model_class: dict[str, Any],
         ) -> tuple[str, dict[str, str]] | None:
             class_id = model_class.get("modelClassId")
-            if class_id is None:
+            if class_id is None or isinstance(class_id, bool):
                 return None
             try:
                 numeric_id = int(class_id)
@@ -509,11 +568,12 @@ class DayBetterApiClient:
                 edition = await self.async_get_edition_scenes(numeric_id, device_pid)
             if not edition:
                 return None
-            cat_name = str(
-                model_class.get("modelClassName")
+            raw_cat_name = str(model_class.get("modelClassName") or "").strip()
+            cat_name = (
+                raw_cat_name
                 or _MODEL_CLASS_NAMES.get(numeric_id)
                 or f"Scene {numeric_id}"
-            ).strip()
+            )
             return cat_name, edition
 
         if classes:
@@ -559,9 +619,6 @@ class DayBetterApiClient:
             catalog.categories,
         )
         return catalog
-
-
-_HEX_CHARS = frozenset("0123456789ABCDEF")
 
 
 def _add_effect(target: dict[str, str], name: Any, order: Any) -> None:

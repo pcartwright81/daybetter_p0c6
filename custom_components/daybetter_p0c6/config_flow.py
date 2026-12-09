@@ -19,6 +19,7 @@ from .api import (
     DayBetterConnectionError,
     DayBetterError,
     DayBetterUser,
+    is_valid_token,
 )
 from .const import CONF_EMAIL, CONF_OTP_CODE, CONF_TOKEN, CONF_USER_GROUP, DOMAIN
 
@@ -39,10 +40,6 @@ STEP_EMAIL_SCHEMA = vol.Schema(
     }
 )
 STEP_OTP_SCHEMA = vol.Schema({vol.Required(CONF_OTP_CODE): str})
-
-
-def _is_valid_token(token: str) -> bool:
-    return bool(token) and all(0x21 <= ord(ch) <= 0x7E for ch in token)
 
 
 def _is_valid_email(email: str) -> bool:
@@ -94,7 +91,7 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             token = user_input[CONF_TOKEN].strip()
-            if not _is_valid_token(token):
+            if not is_valid_token(token):
                 errors["base"] = "invalid_auth"
             else:
                 session = async_get_clientsession(self.hass)
@@ -162,7 +159,12 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             otp_code = user_input[CONF_OTP_CODE].strip()
-            if not otp_code:
+            if (
+                not otp_code
+                or len(otp_code) > 16
+                or not otp_code.isascii()
+                or not otp_code.isprintable()
+            ):
                 errors["base"] = "invalid_auth"
             else:
                 session = async_get_clientsession(self.hass)
@@ -191,10 +193,15 @@ class DayBetterConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def _async_finish_auth(self, user: DayBetterUser) -> ConfigFlowResult:
         await self.async_set_unique_id(str(user.user_group))
+        email = user.email or (
+            str(self._reauth_entry.data.get(CONF_EMAIL) or "")
+            if self._reauth_entry is not None
+            else ""
+        )
         entry_data = {
             CONF_TOKEN: user.token,
             CONF_USER_GROUP: user.user_group,
-            CONF_EMAIL: user.email,
+            CONF_EMAIL: email,
         }
         if self._reauth_entry is not None:
             self._abort_if_unique_id_mismatch(reason="wrong_account")

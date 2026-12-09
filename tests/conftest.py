@@ -325,19 +325,75 @@ def _install_ha_stubs() -> None:
     @dataclass
     class DeviceEntry:
         identifiers: set[tuple[str, str]] = field(default_factory=set)
+        id: str = "dev_1"
+        name: str | None = None
+        model: str | None = None
+        connections: set[tuple[str, str]] = field(default_factory=set)
+
+    class _FakeDeviceRegistry:
+        def __init__(self) -> None:
+            self.devices: dict[str, DeviceEntry] = {}
+
+        def add_device(self, entry: DeviceEntry) -> None:
+            self.devices[entry.id] = entry
+
+        def async_get_device(
+            self, *, identifiers: set[tuple[str, str]]
+        ) -> DeviceEntry | None:
+            for dev in self.devices.values():
+                if dev.identifiers & identifiers:
+                    return dev
+            return None
+
+        def async_update_device(
+            self,
+            device_id: str,
+            *,
+            name: str | None = None,
+            model: str | None = None,
+            new_connections: set[tuple[str, str]] | None = None,
+            merge_connections: set[tuple[str, str]] | None = None,
+        ) -> DeviceEntry | None:
+            dev = self.devices.get(device_id)
+            if dev is None:
+                return None
+            if merge_connections is not None:
+                for other_id, other in self.devices.items():
+                    if other_id != device_id and (
+                        other.connections & merge_connections
+                    ):
+                        raise ValueError("Connection collision")
+                dev.connections = set(dev.connections) | set(merge_connections)
+            if name is not None:
+                dev.name = name
+            if model is not None:
+                dev.model = model
+            if new_connections is not None:
+                dev.connections = set(new_connections)
+            return dev
+
+    def _get_device_registry(hass: Any) -> _FakeDeviceRegistry:
+        if not hasattr(hass, "_device_registry"):
+            hass._device_registry = _FakeDeviceRegistry()
+        return hass._device_registry
 
     dr.DeviceInfo = DeviceInfo
     dr.DeviceEntry = DeviceEntry
+    dr.async_get = _get_device_registry
     sys.modules["homeassistant.helpers.device_registry"] = dr
 
     entity_mod = types.ModuleType("homeassistant.helpers.entity")
 
     class Entity:
         _attr_device_info: DeviceInfo | None = None
+        registry_entry: Any = None
 
         @property
         def device_info(self) -> DeviceInfo | None:
             return self._attr_device_info
+
+        async def async_will_remove_from_hass(self) -> None:
+            return None
 
     entity_mod.Entity = Entity
     sys.modules["homeassistant.helpers.entity"] = entity_mod
@@ -380,6 +436,7 @@ def _install_ha_stubs() -> None:
             self.name = name
             self.update_interval = update_interval
             self.data: _T = None  # type: ignore[assignment]
+            self.last_update_success = True
             self.updated_count = 0
             self.listener_notified_count = 0
             self._listeners: list[Callable[[], None]] = []
@@ -416,6 +473,9 @@ def _install_ha_stubs() -> None:
         @property
         def available(self) -> bool:
             return True
+
+        def _handle_coordinator_update(self) -> None:
+            return None
 
     update_coordinator.DataUpdateCoordinator = DataUpdateCoordinator
     update_coordinator.CoordinatorEntity = CoordinatorEntity

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import config_validation as cv, device_registry as dr
@@ -58,6 +58,8 @@ async def async_remove_config_entry_device(
     device_entry: dr.DeviceEntry,
 ) -> bool:
     """Allow removing a stale device from the registry when it is no longer present."""
+    if config_entry.state is not ConfigEntryState.LOADED:
+        return True
     coordinator = config_entry.runtime_data
     active_ids = {str(device_id) for device_id in (coordinator.data or {})}
     return not any(

@@ -544,3 +544,209 @@ async def test_category_with_colon_delimiter_resolves_via_flat_meta() -> None:
     await coordinator.async_set_effect(100002, "Moods: Night: Calm")
     assert coordinator.data[100002].effect == "Moods: Night: Calm"
     assert coordinator.data[100002].effect_category == "Moods: Night"
+
+
+async def test_stale_poll_does_not_clobber_live_state_and_unchanged_dump_skips_notify() -> (
+    None
+):
+    coordinator, api, ws = await _make_coordinator()
+    await asyncio.sleep(0)
+    ws.sent_json.clear()
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _slow_get_devices(group_id: int) -> list[DayBetterDevice]:
+        started.set()
+        await gate.wait()
+        return [
+            DayBetterDevice(
+                device_id=100002,
+                topic="DEVTOPIC0002",
+                name="Desk Lamp",
+                online=False,
+                is_on=False,
+                mac="AA:BB:CC:DD:EE:03",
+                wlan_mac="AA:BB:CC:DD:EE:04",
+                mold_pid="P0C6",
+            )
+        ]
+
+    api.async_get_devices = _slow_get_devices  # type: ignore[method-assign]
+    poll_task = asyncio.create_task(coordinator._async_update_data())
+    await started.wait()
+
+    # Live command and WS online pulse arrive while poll is in flight
+    await coordinator.async_set_power(100002, True)
+    coordinator.handle_ws_message(
+        json.dumps(
+            {
+                "code": "1",
+                "data": {
+                    "desired": {"data": "1", "type": "4"},
+                    "deviceName": "DEVTOPIC0002",
+                },
+            }
+        )
+    )
+    gate.set()
+    refreshed = await poll_task
+    assert refreshed[100002].is_on is True
+    assert refreshed[100002].online is True
+
+    # Sending identical A110 status dump twice notifies listeners only on the first change
+    status_dump = (
+        "A1106C01C8006432320000"
+        + "FF0FE764" * 20
+        + "01000001010002140058010000020000014852"
+    )
+    frame = json.dumps(
+        {
+            "code": "1",
+            "data": {
+                "desired": {"data": status_dump, "type": 2},
+                "deviceName": "DEVTOPIC0002",
+            },
+        }
+    )
+    before = coordinator.listener_notified_count
+    coordinator.handle_ws_message(frame)
+    after_first = coordinator.listener_notified_count
+    assert after_first == before + 1
+    coordinator.handle_ws_message(frame)
+    assert coordinator.listener_notified_count == after_first
+
+    # Out-of-range RGB raises HomeAssistantError (not raw ValueError)
+    with pytest.raises(HomeAssistantError, match="Invalid RGB color"):
+        await coordinator.async_set_rgb(100002, (300, 0, 0))
+
+    # Local category update succeeds even if device lacks WS topic
+    coordinator.data[100002].topic = ""
+    await coordinator.async_set_effect_category(100002, "Moods")
+    assert coordinator.data[100002].effect_category == "Moods"
+
+
+async def test_ws_stop_closes_socket_on_unsubscribe_timeout_and_legacy_aiohttp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "custom_components.daybetter_p0c6.websocket.WS_SHUTDOWN_TIMEOUT", 0.04
+    )
+    coordinator, _, _ = await _make_coordinator()
+    await asyncio.sleep(0)
+
+    class _HangingUnsubWs(_FakeWebSocket):
+        async def send_json(self, data: dict[str, Any]) -> None:
+            await asyncio.sleep(5)
+
+    ws = _HangingUnsubWs()
+    coordinator.ws_client._ws = ws  # type: ignore[assignment]
+    coordinator.ws_client._subscribed_topics = {"DEVTOPIC0002"}
+    await coordinator.ws_client.async_stop()
+    assert ws.closed is True
+
+    # Simulate aiohttp < 3.11 without ClientWSTimeout
+    monkeypatch.delattr(aiohttp, "ClientWSTimeout", raising=False)
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _LegacySession:
+        def ws_connect(self, url: str, **kwargs: Any) -> Any:
+            captured_kwargs.append(kwargs)
+            coordinator.ws_client._stop_event.set()
+            return _FakeWebSocket(messages=[])
+
+    coordinator.ws_client._session = _LegacySession()  # type: ignore[assignment]
+    coordinator.ws_client._stop_event.clear()
+    await coordinator.ws_client._async_ws_loop()
+    assert captured_kwargs and "receive_timeout" in captured_kwargs[0]
+    assert "timeout" not in captured_kwargs[0]
+
+
+async def test_status_dump_marks_device_online_and_concurrent_stop_safe() -> None:
+    coordinator, _, ws = await _make_coordinator()
+    await asyncio.sleep(0)
+    assert coordinator.data[100002].online is False
+
+    status_dump = (
+        "A1106C01C8006432320000"
+        + "FF0FE764" * 20
+        + "01000001010002140058010000020000014852"
+    )
+    coordinator.handle_ws_message(
+        json.dumps(
+            {
+                "code": "1",
+                "data": {
+                    "desired": {"data": status_dump, "type": 2},
+                    "deviceName": "DEVTOPIC0002",
+                },
+            }
+        )
+    )
+    assert coordinator.data[100002].online is True
+
+    # Errored topic sync task must not crash async_stop_websocket, and concurrent stops serialize cleanly
+    async def _bad_sync() -> None:
+        raise RuntimeError("sync boom")
+
+    bad_task = asyncio.create_task(_bad_sync())
+    coordinator._topic_sync_tasks.add(bad_task)
+    await asyncio.sleep(0)
+    await asyncio.gather(
+        coordinator.async_stop_websocket(),
+        coordinator.async_stop_websocket(),
+    )
+    assert ws.closed is True
+
+    # If stop_event is set during ws_connect handshake, loop exits without subscribing
+    class _StopDuringConnectSession:
+        def ws_connect(self, url: str, **kwargs: Any) -> Any:
+            coordinator.ws_client._stop_event.set()
+            return _FakeWebSocket(messages=[])
+
+    ws_after = _FakeWebSocket()
+    coordinator.ws_client._session = _StopDuringConnectSession()  # type: ignore[assignment]
+    coordinator.ws_client._stop_event.clear()
+    await coordinator.ws_client._async_ws_loop()
+    assert ws_after.sent_json == []
+    assert coordinator.ws_client.subscribed_topics == frozenset()
+
+
+async def test_ws_invalid_token_triggers_reauth_without_connecting() -> None:
+    called = False
+
+    class _NeverConnectSession:
+        def ws_connect(self, url: str, **kwargs: Any) -> Any:
+            nonlocal called
+            called = True
+            return _FakeWebSocket()
+
+    api = _FakeApi()
+    api.token = "corrupted\ntoken"
+    entry = ConfigEntry()
+    coordinator = DayBetterDataUpdateCoordinator(
+        hass=HomeAssistant(),
+        config_entry=entry,
+        api=api,  # type: ignore[arg-type]
+        session=_NeverConnectSession(),  # type: ignore[arg-type]
+        user_group=1000001,
+    )
+    await coordinator.ws_client._async_ws_loop()
+    assert called is False
+    assert entry.reauth_started is True
+
+
+async def test_noop_topic_sync_skipped_and_brightness_clamped() -> None:
+    coordinator, _, _ = await _make_coordinator()
+    await asyncio.sleep(0)
+    tasks_after_first = len(coordinator.hass.tasks)
+
+    # Subsequent poll with identical topics must NOT spawn a redundant topic-sync task
+    await coordinator._async_update_data()
+    assert len(coordinator.hass.tasks) == tasks_after_first
+
+    await coordinator.async_set_rgb(100002, (255, 0, 0), brightness=400)
+    assert coordinator.data[100002].brightness == 255
+
+    await coordinator.async_set_rgb(100002, (255, 0, 0), brightness=-20)
+    assert coordinator.data[100002].brightness == 0
