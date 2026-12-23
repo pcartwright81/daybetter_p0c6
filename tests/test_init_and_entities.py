@@ -442,3 +442,153 @@ async def test_device_registry_collision_and_partial_disable_order_safe() -> Non
     await added_selects[1].async_will_remove_from_hass()
     coordinator.async_update_listeners()
     assert len(added_selects) == 2
+
+
+async def test_setup_entry_deduplicates_legacy_bluetooth_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hass = HomeAssistant()
+    entry = ConfigEntry(
+        data={CONF_TOKEN: "tok", CONF_USER_GROUP: 1000001},
+        entry_id="e_bt",
+    )
+    device_registry = dr.async_get(hass)
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_lamp_1",
+            identifiers={(DOMAIN, "100001")},
+            config_entries={"e_bt"},
+            connections={
+                (dr.CONNECTION_NETWORK_MAC, "c0:50:6c:f6:73:d8"),
+                (dr.CONNECTION_BLUETOOTH, "c0:50:6c:f6:73:da"),
+                (dr.CONNECTION_BLUETOOTH, "C0:50:6C:F6:73:DA"),
+                ("other", "ext-1"),
+            },
+        )
+    )
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_lamp_2",
+            identifiers={(DOMAIN, "100002")},
+            config_entries={"e_bt"},
+            connections={
+                (dr.CONNECTION_BLUETOOTH, "aa-bb-cc-dd-ee-11"),
+                (dr.CONNECTION_BLUETOOTH, "00:00:00:00:00:00"),
+                (dr.CONNECTION_BLUETOOTH, "12345678-1234-1234-1234-1234567890AB"),
+            },
+        )
+    )
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_unrelated",
+            identifiers={("other_domain", "999")},
+            config_entries={"other_entry"},
+            connections={(dr.CONNECTION_BLUETOOTH, "aa:bb:cc:11:22:33")},
+        )
+    )
+
+    async def _fake_update(
+        self: DayBetterDataUpdateCoordinator,
+    ) -> dict[int, DayBetterDevice]:
+        return {100001: _make_device(100001)}
+
+    monkeypatch.setattr(
+        DayBetterDataUpdateCoordinator, "_async_update_data", _fake_update
+    )
+    monkeypatch.setattr(
+        DayBetterDataUpdateCoordinator, "async_start_websocket", lambda self: None
+    )
+
+    assert await async_setup_entry(hass, entry) is True
+
+    lamp_1 = device_registry.async_get_device(identifiers={(DOMAIN, "100001")})
+    assert lamp_1 is not None
+    assert lamp_1.connections == {
+        (dr.CONNECTION_NETWORK_MAC, "c0:50:6c:f6:73:d8"),
+        (dr.CONNECTION_BLUETOOTH, "C0:50:6C:F6:73:DA"),
+        ("other", "ext-1"),
+    }
+
+    lamp_2 = device_registry.async_get_device(identifiers={(DOMAIN, "100002")})
+    assert lamp_2 is not None
+    assert lamp_2.connections == {
+        (dr.CONNECTION_BLUETOOTH, "AA:BB:CC:DD:EE:11"),
+        (dr.CONNECTION_BLUETOOTH, "12345678-1234-1234-1234-1234567890AB"),
+    }
+
+    unrelated = device_registry.async_get_device(identifiers={("other_domain", "999")})
+    assert unrelated is not None
+    assert unrelated.connections == {(dr.CONNECTION_BLUETOOTH, "aa:bb:cc:11:22:33")}
+
+
+async def test_setup_entry_bluetooth_cleanup_handles_collision_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hass = HomeAssistant()
+    entry = ConfigEntry(
+        data={CONF_TOKEN: "tok", CONF_USER_GROUP: 1000001},
+        entry_id="e_collide",
+    )
+    device_registry = dr.async_get(hass)
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_lamp_1",
+            identifiers={(DOMAIN, "100001")},
+            config_entries={"e_collide"},
+            connections={(dr.CONNECTION_BLUETOOTH, "c0:50:6c:f6:73:da")},
+        )
+    )
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_other",
+            identifiers={("bluetooth", "other")},
+            config_entries={"other_entry"},
+            connections={(dr.CONNECTION_BLUETOOTH, "C0:50:6C:F6:73:DA")},
+        )
+    )
+
+    async def _fake_update(
+        self: DayBetterDataUpdateCoordinator,
+    ) -> dict[int, DayBetterDevice]:
+        return {100001: _make_device(100001)}
+
+    monkeypatch.setattr(
+        DayBetterDataUpdateCoordinator, "_async_update_data", _fake_update
+    )
+    monkeypatch.setattr(
+        DayBetterDataUpdateCoordinator, "async_start_websocket", lambda self: None
+    )
+
+    assert await async_setup_entry(hass, entry) is True
+    lamp_1 = device_registry.async_get_device(identifiers={(DOMAIN, "100001")})
+    assert lamp_1 is not None
+    assert lamp_1.connections == {(dr.CONNECTION_BLUETOOTH, "c0:50:6c:f6:73:da")}
+
+
+async def test_coordinator_sync_deduplicates_stale_bluetooth_connections() -> None:
+    hass = HomeAssistant()
+    coordinator = _make_coordinator_with_data({100001: _make_device(100001)})
+    coordinator.hass = hass
+
+    device_registry = dr.async_get(hass)
+    device_registry.add_device(
+        dr.DeviceEntry(
+            id="dev_100001",
+            identifiers={(DOMAIN, "100001")},
+            name="Old Name",
+            model="P0C6",
+            connections={
+                (dr.CONNECTION_BLUETOOTH, "aa:bb:cc:dd:ee:01"),
+                ("other", "ext-1"),
+            },
+        )
+    )
+
+    coordinator._async_sync_device_registry(coordinator.data[100001])
+    dev = device_registry.async_get_device(identifiers={(DOMAIN, "100001")})
+    assert dev is not None
+    assert dev.connections == {
+        (dr.CONNECTION_NETWORK_MAC, "AA:BB:CC:DD:EE:02"),
+        (dr.CONNECTION_BLUETOOTH, "AA:BB:CC:DD:EE:01"),
+        ("other", "ext-1"),
+    }

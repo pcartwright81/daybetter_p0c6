@@ -329,6 +329,7 @@ def _install_ha_stubs() -> None:
         name: str | None = None
         model: str | None = None
         connections: set[tuple[str, str]] = field(default_factory=set)
+        config_entries: set[str] = field(default_factory=set)
 
     class _FakeDeviceRegistry:
         def __init__(self) -> None:
@@ -357,19 +358,26 @@ def _install_ha_stubs() -> None:
             dev = self.devices.get(device_id)
             if dev is None:
                 return None
+            if merge_connections is not None and new_connections is not None:
+                raise HomeAssistantError(
+                    "Cannot define both merge_connections and new_connections"
+                )
             if merge_connections is not None:
                 for other_id, other in self.devices.items():
                     if other_id != device_id and (
                         other.connections & merge_connections
                     ):
-                        raise ValueError("Connection collision")
+                        raise HomeAssistantError("Connection collision")
                 dev.connections = set(dev.connections) | set(merge_connections)
+            if new_connections is not None:
+                for other_id, other in self.devices.items():
+                    if other_id != device_id and (other.connections & new_connections):
+                        raise HomeAssistantError("Connection collision")
+                dev.connections = set(new_connections)
             if name is not None:
                 dev.name = name
             if model is not None:
                 dev.model = model
-            if new_connections is not None:
-                dev.connections = set(new_connections)
             return dev
 
     def _get_device_registry(hass: Any) -> _FakeDeviceRegistry:
@@ -377,9 +385,19 @@ def _install_ha_stubs() -> None:
             hass._device_registry = _FakeDeviceRegistry()
         return hass._device_registry
 
+    def _async_entries_for_config_entry(
+        registry: _FakeDeviceRegistry, config_entry_id: str
+    ) -> list[DeviceEntry]:
+        return [
+            dev
+            for dev in registry.devices.values()
+            if config_entry_id in dev.config_entries
+        ]
+
     dr.DeviceInfo = DeviceInfo
     dr.DeviceEntry = DeviceEntry
     dr.async_get = _get_device_registry
+    dr.async_entries_for_config_entry = _async_entries_for_config_entry
     sys.modules["homeassistant.helpers.device_registry"] = dr
 
     entity_mod = types.ModuleType("homeassistant.helpers.entity")

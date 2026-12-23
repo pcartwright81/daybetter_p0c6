@@ -20,6 +20,8 @@ from .api import (
     DayBetterDevice,
     DayBetterError,
     EffectCatalog,
+    is_placeholder_mac,
+    normalize_mac,
 )
 from .const import (
     CMD_POWER_OFF,
@@ -40,6 +42,39 @@ from .protocol import (
 from .websocket import DayBetterWebSocketClient
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def build_device_connections(device: DayBetterDevice) -> set[tuple[str, str]]:
+    """Build normalized Device Registry connections for a DayBetter device."""
+    connections: set[tuple[str, str]] = set()
+    if wlan_mac := normalize_mac(device.wlan_mac):
+        connections.add((dr.CONNECTION_NETWORK_MAC, wlan_mac))
+    if bt_mac := normalize_mac(device.mac):
+        connections.add((dr.CONNECTION_BLUETOOTH, bt_mac))
+    return connections
+
+
+def normalize_registry_connections(
+    connections: set[tuple[str, str]],
+) -> set[tuple[str, str]]:
+    """Canonicalize Bluetooth MAC connections and drop placeholder Bluetooth MACs.
+
+    Home Assistant's Device Registry normalizes CONNECTION_NETWORK_MAC via
+    format_mac(), but stores CONNECTION_BLUETOOTH verbatim and case-sensitively.
+    Earlier versions stored raw lowercase Bluetooth MACs from the API, which
+    later merged alongside uppercase MACs and produced duplicate Bluetooth
+    entries on the device card.
+    """
+    cleaned: set[tuple[str, str]] = set()
+    for conn_type, conn_value in connections:
+        if conn_type == dr.CONNECTION_BLUETOOTH:
+            if normalized := normalize_mac(conn_value):
+                cleaned.add((dr.CONNECTION_BLUETOOTH, normalized))
+            elif not is_placeholder_mac(conn_value):
+                cleaned.add((conn_type, conn_value))
+        else:
+            cleaned.add((conn_type, conn_value))
+    return cleaned
 
 
 class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDevice]]):
@@ -188,20 +223,19 @@ class DayBetterDataUpdateCoordinator(DataUpdateCoordinator[dict[int, DayBetterDe
         )
         if dev_entry is None:
             return
-        connections: set[tuple[str, str]] = set()
-        if device.wlan_mac:
-            connections.add((dr.CONNECTION_NETWORK_MAC, device.wlan_mac))
-        if device.mac:
-            connections.add((dr.CONNECTION_BLUETOOTH, device.mac))
+        connections = build_device_connections(device)
+        cleaned = normalize_registry_connections(set(dev_entry.connections))
         update_kwargs: dict[str, Any] = {
             "name": device.name,
             "model": device.mold_pid,
         }
-        if connections:
+        if cleaned != dev_entry.connections:
+            update_kwargs["new_connections"] = cleaned | connections
+        elif connections:
             update_kwargs["merge_connections"] = connections
         try:
             device_registry.async_update_device(dev_entry.id, **update_kwargs)
-        except ValueError as err:
+        except (ValueError, HomeAssistantError) as err:
             _LOGGER.warning(
                 "Could not update Device Registry connections for device %s: %s",
                 device.device_id,

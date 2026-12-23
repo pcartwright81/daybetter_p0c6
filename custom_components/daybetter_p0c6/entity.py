@@ -4,14 +4,13 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 from homeassistant.core import callback
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .api import DayBetterDevice
 from .const import DOMAIN
-from .coordinator import DayBetterDataUpdateCoordinator
+from .coordinator import DayBetterDataUpdateCoordinator, build_device_connections
 
 if TYPE_CHECKING:
     from . import DayBetterConfigEntry
@@ -95,15 +94,10 @@ class DayBetterEntity(CoordinatorEntity[DayBetterDataUpdateCoordinator]):
         await super().async_will_remove_from_hass()
 
     def _build_device_info(self, device: DayBetterDevice | None) -> DeviceInfo:
-        connections: set[tuple[str, str]] = set()
         if device is not None:
-            if device.wlan_mac:
-                connections.add((dr.CONNECTION_NETWORK_MAC, device.wlan_mac))
-            if device.mac:
-                connections.add((dr.CONNECTION_BLUETOOTH, device.mac))
             return DeviceInfo(
                 identifiers={(DOMAIN, str(device.device_id))},
-                connections=connections,
+                connections=build_device_connections(device),
                 name=device.name,
                 manufacturer="DayBetter",
                 model=device.mold_pid,

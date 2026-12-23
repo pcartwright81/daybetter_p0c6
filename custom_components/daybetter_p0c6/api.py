@@ -171,8 +171,8 @@ class DayBetterDevice:
             name=name,
             online=_safe_int(payload.get("deviceState")) == 1,
             is_on=_safe_int(payload.get("deviceSwitchStatus")) == 1,
-            mac=_normalize_mac(payload.get("deviceMac")),
-            wlan_mac=_normalize_mac(payload.get("deviceWlanMac")),
+            mac=normalize_mac(payload.get("deviceMac")),
+            wlan_mac=normalize_mac(payload.get("deviceWlanMac")),
             mold_pid=str(payload.get("deviceMoldPid") or DEFAULT_PID),
         )
 
@@ -186,7 +186,8 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _normalize_mac(value: Any) -> str | None:
+def normalize_mac(value: Any) -> str | None:
+    """Normalize a 12-hex MAC address to canonical uppercase colon-separated form."""
     if not value or not isinstance(value, str):
         return None
     hex_only = value.strip().replace(":", "").replace("-", "").upper()
@@ -197,6 +198,14 @@ def _normalize_mac(value: Any) -> str | None:
     ):
         return None
     return ":".join(hex_only[i : i + 2] for i in range(0, 12, 2))
+
+
+def is_placeholder_mac(value: Any) -> bool:
+    """Return True if value is a known placeholder MAC (all zeros or all Fs)."""
+    if not value or not isinstance(value, str):
+        return False
+    hex_only = value.strip().replace(":", "").replace("-", "").upper()
+    return hex_only in _INVALID_MACS
 
 
 def _is_auth_failure(code: Any, message: str) -> bool:
