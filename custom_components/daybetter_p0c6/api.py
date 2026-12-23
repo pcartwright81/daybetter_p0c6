@@ -218,6 +218,21 @@ def _is_auth_failure(code: Any, message: str) -> bool:
     return bool(_AUTH_MSG_RE.search(message))
 
 
+def _format_connection_error(err: BaseException) -> str:
+    """Format a connection or timeout error so logs never end with a blank message."""
+    detail = str(err).strip()
+    if detail:
+        return detail
+    if isinstance(err, TimeoutError):
+        total = _REQUEST_TIMEOUT.total
+        return (
+            f"request timed out after {total:g}s"
+            if total is not None
+            else "request timed out"
+        )
+    return type(err).__name__
+
+
 class DayBetterApiClient:
     """Async REST client for the DayBetter cloud API."""
 
@@ -262,6 +277,7 @@ class DayBetterApiClient:
         json_body: dict[str, Any] | None = None,
         form_empty: bool = False,
         include_auth: bool = True,
+        retry_on_disconnect: bool = False,
     ) -> Any:
         url = f"{API_BASE_URL}{endpoint}"
         headers = self._base_headers(include_auth=include_auth)
@@ -274,30 +290,43 @@ class DayBetterApiClient:
             headers["Content-Type"] = "application/json; charset=utf-8"
             kwargs["json"] = json_body if json_body is not None else {}
 
-        try:
-            async with self._session.post(url, **kwargs) as response:
-                if response.status in (401, 403):
-                    raise DayBetterAuthError(
-                        f"Authentication failed with HTTP {response.status}"
+        attempts = 2 if retry_on_disconnect else 1
+        body: Any = None
+        for attempt in range(attempts):
+            try:
+                async with self._session.post(url, **kwargs) as response:
+                    if response.status in (401, 403):
+                        raise DayBetterAuthError(
+                            f"Authentication failed with HTTP {response.status}"
+                        )
+                    if response.status >= 400:
+                        raise DayBetterConnectionError(
+                            f"HTTP {response.status} calling {endpoint}"
+                        )
+                    try:
+                        body = await response.json(content_type=None)
+                    except ValueError as err:
+                        raise DayBetterError(
+                            f"Invalid JSON response from {endpoint}"
+                        ) from err
+                break
+            except aiohttp.ServerDisconnectedError as err:
+                if attempt + 1 < attempts:
+                    _LOGGER.debug(
+                        "Server disconnected calling %s; retrying once", endpoint
                     )
-                if response.status >= 400:
-                    raise DayBetterConnectionError(
-                        f"HTTP {response.status} calling {endpoint}"
-                    )
-                try:
-                    body: Any = await response.json(content_type=None)
-                except ValueError as err:
-                    raise DayBetterError(
-                        f"Invalid JSON response from {endpoint}"
-                    ) from err
-        except (TimeoutError, aiohttp.ClientError) as err:
-            raise DayBetterConnectionError(
-                f"Connection error calling {endpoint}: {err}"
-            ) from err
-        except ValueError as err:
-            raise DayBetterError(
-                f"Invalid request parameter for {endpoint}: {err}"
-            ) from err
+                    continue
+                raise DayBetterConnectionError(
+                    f"Connection error calling {endpoint}: {_format_connection_error(err)}"
+                ) from err
+            except (TimeoutError, aiohttp.ClientError) as err:
+                raise DayBetterConnectionError(
+                    f"Connection error calling {endpoint}: {_format_connection_error(err)}"
+                ) from err
+            except ValueError as err:
+                raise DayBetterError(
+                    f"Invalid request parameter for {endpoint}: {err}"
+                ) from err
 
         if not isinstance(body, dict):
             raise DayBetterError(
@@ -365,6 +394,7 @@ class DayBetterApiClient:
             ENDPOINT_GET_APP_USER,
             form_empty=True,
             include_auth=True,
+            retry_on_disconnect=True,
         )
         if not isinstance(data, dict) or data.get("userGroup") is None:
             raise DayBetterAuthError("Token validation response missing userGroup")
@@ -389,6 +419,7 @@ class DayBetterApiClient:
         data = await self._post(
             ENDPOINT_GET_DEVICE,
             json_body={"groupId": group_id},
+            retry_on_disconnect=True,
         )
         if not isinstance(data, list):
             return []
@@ -423,6 +454,7 @@ class DayBetterApiClient:
                 "versionNumber": APP_VERSION,
                 "appLanguage": LANGUAGE_TYPE,
             },
+            retry_on_disconnect=True,
         )
         if not isinstance(data, list):
             return []
@@ -445,6 +477,7 @@ class DayBetterApiClient:
                     "versionNumber": APP_VERSION,
                     "appLanguage": LANGUAGE_TYPE,
                 },
+                retry_on_disconnect=True,
             )
             if not isinstance(data, dict):
                 break
@@ -486,6 +519,7 @@ class DayBetterApiClient:
                     "appLanguage": LANGUAGE_TYPE,
                     "modelClassId": model_class_id,
                 },
+                retry_on_disconnect=True,
             )
             if not isinstance(data, dict):
                 break
@@ -518,6 +552,7 @@ class DayBetterApiClient:
                 "versionNumber": APP_VERSION,
                 "appLanguage": LANGUAGE_TYPE,
             },
+            retry_on_disconnect=True,
         )
         effects: dict[str, str] = {}
         if not isinstance(data, dict):

@@ -426,7 +426,7 @@ async def test_ws_send_timeout_redacts_token_and_message_callback_isolated(
     hanging_ws = _HangingSendWs()
     coordinator.ws_client._ws = hanging_ws  # type: ignore[assignment]
 
-    with pytest.raises(HomeAssistantError, match="Failed to send"):
+    with pytest.raises(HomeAssistantError, match=r"Failed to send.*TimeoutError"):
         await coordinator.ws_client.async_send_json({"type": 2})
     assert hanging_ws.closed is True
 

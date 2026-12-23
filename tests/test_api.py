@@ -581,3 +581,63 @@ async def test_effect_catalog_skips_bool_class_id_and_whitespace_category_name()
     catalog = await client.async_get_effect_catalog("P0C6")
     assert catalog.categories == ["Festival"]
     assert catalog.flat == {"Festival: Sunset": "A009042270FF"}
+
+
+async def test_connection_errors_never_blank_and_reads_retry_on_server_disconnect() -> (
+    None
+):
+    import aiohttp
+
+    from custom_components.daybetter_p0c6.api import DayBetterConnectionError
+
+    # Bare TimeoutError() has empty str(err) in Python 3.12; error message must remain informative
+    timeout_session = _FakeSession({}, post_error=TimeoutError())
+    timeout_client = DayBetterApiClient(timeout_session, token="tok_live")  # type: ignore[arg-type]
+    with pytest.raises(
+        DayBetterConnectionError,
+        match=r"Connection error calling /device/app/getDevice: request timed out after 15s",
+    ):
+        await timeout_client.async_get_devices(1000001)
+    assert len(timeout_session.calls) == 1
+
+    # Bare aiohttp.ClientError() falls back to exception class name
+    bare_client_err_session = _FakeSession({}, post_error=aiohttp.ClientError())
+    bare_client = DayBetterApiClient(bare_client_err_session, token="tok_live")  # type: ignore[arg-type]
+    with pytest.raises(
+        DayBetterConnectionError,
+        match=r"Connection error calling /device/app/getDevice: ClientError",
+    ):
+        await bare_client.async_get_devices(1000001)
+
+    # Idempotent read retries once on ServerDisconnectedError (stale pooled keep-alive socket)
+    class _FlakyDisconnectSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def post(self, url: str, **kwargs: Any) -> _FakeResponse:
+            self.calls += 1
+            if self.calls == 1:
+                raise aiohttp.ServerDisconnectedError()
+            return _FakeResponse(
+                {
+                    "code": 1,
+                    "message": "success",
+                    "data": [{"deviceId": 100001, "deviceName": "DEV1"}],
+                }
+            )
+
+    flaky_session = _FlakyDisconnectSession()
+    retry_client = DayBetterApiClient(flaky_session, token="tok_live")  # type: ignore[arg-type]
+    devices = await retry_client.async_get_devices(1000001)
+    assert [d.device_id for d in devices] == [100001]
+    assert flaky_session.calls == 2
+
+    # Non-idempotent power mutation does NOT retry on ServerDisconnectedError
+    disconnect_session = _FakeSession({}, post_error=aiohttp.ServerDisconnectedError())
+    mutate_client = DayBetterApiClient(disconnect_session, token="tok_live")  # type: ignore[arg-type]
+    with pytest.raises(
+        DayBetterConnectionError,
+        match=r"Connection error calling /device/app/controlDeviceInList: Server disconnected",
+    ):
+        await mutate_client.async_set_power(100001, True)
+    assert len(disconnect_session.calls) == 1

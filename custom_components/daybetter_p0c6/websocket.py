@@ -90,7 +90,8 @@ class DayBetterWebSocketClient:
             if encoded_token is not None
             else (quote(active_token, safe="") if active_token else None)
         )
-        return redact_token(str(err), active_token, active_encoded)
+        detail = redact_token(str(err), active_token, active_encoded).strip()
+        return detail or type(err).__name__
 
     @property
     def is_connected(self) -> bool:

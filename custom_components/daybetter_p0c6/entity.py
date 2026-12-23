@@ -75,22 +75,22 @@ class DayBetterEntity(CoordinatorEntity[DayBetterDataUpdateCoordinator]):
     ) -> None:
         super().__init__(coordinator)
         self._device_id = device_id
-        self._on_remove: Callable[[bool], None] | None = None
+        self._discovery_on_remove: Callable[[bool], None] | None = None
         self._attr_device_info = self._build_device_info(
             (coordinator.data or {}).get(device_id)
         )
 
     def set_on_remove(self, callback_fn: Callable[[bool], None]) -> None:
         """Register a callback invoked when this entity is removed from Home Assistant."""
-        self._on_remove = callback_fn
+        self._discovery_on_remove = callback_fn
 
     async def async_will_remove_from_hass(self) -> None:
         """Notify dynamic discovery when this entity is removed from Home Assistant."""
-        if self._on_remove is not None:
+        if self._discovery_on_remove is not None:
             registry_entry = getattr(self, "registry_entry", None)
             is_disabled = bool(registry_entry is not None and registry_entry.disabled)
-            self._on_remove(is_disabled)
-            self._on_remove = None
+            self._discovery_on_remove(is_disabled)
+            self._discovery_on_remove = None
         await super().async_will_remove_from_hass()
 
     def _build_device_info(self, device: DayBetterDevice | None) -> DeviceInfo:

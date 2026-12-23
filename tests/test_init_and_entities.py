@@ -592,3 +592,41 @@ async def test_coordinator_sync_deduplicates_stale_bluetooth_connections() -> No
         (dr.CONNECTION_BLUETOOTH, "AA:BB:CC:DD:EE:01"),
         ("other", "ext-1"),
     }
+
+
+async def test_entities_preserve_ha_entity_async_on_remove() -> None:
+    hass = HomeAssistant()
+    coordinator = _make_coordinator_with_data(
+        {100001: _make_device(100001), 100002: _make_device(100002)}
+    )
+    entry = coordinator.config_entry
+    entry.runtime_data = coordinator
+
+    added_lights: list[DayBetterLightEntity] = []
+    added_selects: list[Any] = []
+    added_numbers: list[DayBetterEffectSpeedNumber] = []
+
+    await async_setup_light(hass, entry, lambda ents: added_lights.extend(ents))
+    await async_setup_select(hass, entry, lambda ents: added_selects.extend(ents))
+    await async_setup_number(hass, entry, lambda ents: added_numbers.extend(ents))
+
+    all_entities = [*added_lights, *added_selects, *added_numbers]
+    assert len(all_entities) == 8
+
+    # Home Assistant's EntityPlatform._async_add_entity calls entity.async_on_remove()
+    # on every added entity; shadowing Entity._on_remove breaks all platforms at setup.
+    platform_removed: list[str] = []
+    for entity in all_entities:
+        uid = entity._attr_unique_id or ""
+        entity.async_on_remove(lambda u=uid: platform_removed.append(u))
+
+    for entity in all_entities:
+        await entity.async_will_remove_from_hass()
+        entity._call_on_remove_callbacks()
+
+    assert len(platform_removed) == 8
+    # Removing all entities without disabled flag still allows dynamic re-discovery
+    coordinator.async_update_listeners()
+    assert len(added_lights) == 4
+    assert len(added_selects) == 8
+    assert len(added_numbers) == 4

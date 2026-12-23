@@ -404,11 +404,23 @@ def _install_ha_stubs() -> None:
 
     class Entity:
         _attr_device_info: DeviceInfo | None = None
+        _on_remove: list[Callable[[], None]] | None = None
         registry_entry: Any = None
 
         @property
         def device_info(self) -> DeviceInfo | None:
             return self._attr_device_info
+
+        def async_on_remove(self, func: Callable[[], None]) -> None:
+            if self._on_remove is None:
+                self._on_remove = []
+            self._on_remove.append(func)
+
+        def _call_on_remove_callbacks(self) -> None:
+            if self._on_remove is None:
+                return
+            while self._on_remove:
+                self._on_remove.pop()()
 
         async def async_will_remove_from_hass(self) -> None:
             return None
